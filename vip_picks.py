@@ -31,8 +31,11 @@ BOGOTA = ZoneInfo("America/Bogota")
 SLATE_TTL = 45 * 60
 STALE_MAX = 12 * 60 * 60
 MAX_FIXTURES = 6                # per-league slates (filters)
-ALL_MAX_ANALYZED = 16           # main card: fixtures fully analyzed (15-game venue samples)
-ALL_MAX_ODDS_PROBES = 30        # main card: odds lookups used to pre-screen fixtures
+ALL_MAX_ANALYZED = 60           # v12: main card analyzes every eligible fixture of the day (15-game venue samples)
+ALL_MAX_ODDS_PROBES = 90        # v12: odds lookups used to pre-screen fixtures (1 call each, cached)
+CARD_BUILD_CALL_CAP = 1500      # v12: call budget of the cycle that builds the day's card (before it is frozen)
+CARD_BUILD_RESERVE = 3500       # v12: calls always left untouched for the rest of the API-Football day
+OVERNIGHT_GRADE_EVERY = 30 * 60  # v12: overnight grading cadence (00:00-07:00 Bogotá)
 FIXTURE_CALL_RESERVE = 45       # uncached calls one fixture may need; stop the cycle before it runs dry
 FIXTURE_LIST_TTL = 3 * 60 * 60  # whole-day fixture lists (kickoff + status re-checked locally)
 PICK_LEAD_MINUTES = 10          # never publish a pick for a match that starts in < 10 min
@@ -896,8 +899,27 @@ VENUE_MIN_SAMPLE = 8           # home/away split needs 8+ games, else fall back 
 MIN_OPP_SUPPORT = 60.0         # opponent's mirror record must back the pick
 MAXIMA_OPP_SUPPORT = 70.0
 MATCH_SIDE_MIN = 55.0          # each team must back a match-level market on its own
-UNDER_GOALS_MAX_ODD = 1.55     # pricier goal unders = bookmaker sees risk -> Media at most
+UNDER_GOALS_MAX_ODD = 1.55     # pricier goal unders = bookmaker sees risk (never Máxima)
 UNDER_GOALS_HIGH_ODD_MIN_MODEL = 65.0
+# v12 (data: goal unders > 1.55 went 1-4, -3.25u; <= 1.55 went 7-1, +2.25u). A pricier goal
+# under only survives with confidence 5 and a real edge; it is never Máxima.
+UNDER_GOALS_HIGH_ODD_MIN_CONF = 5
+UNDER_GOALS_HIGH_ODD_MIN_EDGE = 6.0
+# v12 cards (data: 8-10, -4.8u; team cards Over 2-4). Team cards Over is dropped; any other
+# cards pick needs hit >= 80 and edge >= 6, is capped at Media unless it passes Máxima,
+# and the card holds at most one of them.
+CARDS_MARKETS = {"cards", "cards_total", "yellow", "cards_against"}
+CARDS_MIN_HIT = 80.0
+CARDS_MIN_EDGE = 6.0
+MAX_CARDS_PICKS_PER_CARD = 1
+# v12: football confidence 3 is kept off the fixed card (3-5, -1.57u; model prob 58-66% vs
+# 59.7% break-even leaves no edge). No filler: fewer picks beat negative-value picks.
+FOOTBALL_MIN_CARD_CONF = 4
+# v12: a price built from < 3 bookmakers is a thin consensus (books<3 went 6-6, -2.25u).
+MIN_BOOKS_CARD = 3
+# Mild prior for markets with a positive record so far (corners 8-2, BTTS 3-0). Ordering only;
+# never lets a pick past a filter.
+MARKET_RANK_BONUS = {"corners_total": 1.10, "corners_for": 1.10, "corners_against": 1.10, "btts": 1.10}
 FOOTBALL_DAILY_CAP = 8
 NBA_DAILY_CAP = 2
 MAX_PICKS_PER_FIXTURE = 2
@@ -1252,7 +1274,7 @@ def _attach_odds(cand: dict, info: Optional[dict], odds_index: Optional[dict] = 
     with the no-vig market probability. Publish only if edge >= MIN_EDGE p.p."""
     if not info or not info.get("verified"):
         return None
-    if info.get("n", 0) < MIN_BOOKS_PAIR or info.get("avg", 0) < MIN_ODD:
+    if info.get("n", 0) < MIN_BOOKS_CARD or info.get("avg", 0) < MIN_ODD:
         return None
     avg = float(info["avg"])
     implied = 100.0 / avg
@@ -1279,10 +1301,11 @@ def _attach_odds(cand: dict, info: Optional[dict], odds_index: Optional[dict] = 
     if venue_fallback:
         conf = min(conf, CONF_ALTA)
     if _is_under_goals(cand) and avg > UNDER_GOALS_MAX_ODD:
-        # The book prices this under as risky: Media at most, and drop weak ones.
-        if p_model < UNDER_GOALS_HIGH_ODD_MIN_MODEL:
+        # v12: the book prices this under as risky. Keep it only with confidence 5 and a
+        # real edge, otherwise drop it. It can never wear the Máxima label.
+        if (p_model < UNDER_GOALS_HIGH_ODD_MIN_MODEL or conf < UNDER_GOALS_HIGH_ODD_MIN_CONF
+                or edge < UNDER_GOALS_HIGH_ODD_MIN_EDGE):
             return None
-        conf = min(conf, CONF_MEDIA)
         cand["under_goals_high_odd"] = True
     cand["avg_odd"] = avg
     cand["odd_min"] = info["min"]
@@ -1869,18 +1892,65 @@ def _rank_nba_props(candidates: list[dict], limit: int = 5, keep_score: bool = F
     return ranked
 
 
+def _v12_football_block(cand: dict) -> Optional[str]:
+    """v12 card filters for one football candidate. None = allowed on the fixed card."""
+    market = (cand.get("market") or "").lower()
+    selection = cand.get("selection")
+    try:
+        hit = float(cand.get("hit_rate") or 0)
+        edge = float(cand.get("edge") or 0)
+        conf = int(cand.get("confidence") or 0)
+    except (TypeError, ValueError):
+        return "datos"
+    if market in {"cards", "yellow", "cards_against"} and selection == "Over":
+        return "tarjetas_equipo_over"
+    if market in CARDS_MARKETS:
+        if hit < CARDS_MIN_HIT:
+            return f"tarjetas_hit<{CARDS_MIN_HIT:g}({hit})"
+        if edge < CARDS_MIN_EDGE:
+            return f"tarjetas_edge<{CARDS_MIN_EDGE:g}({edge})"
+    if conf < FOOTBALL_MIN_CARD_CONF:
+        return f"confianza<{FOOTBALL_MIN_CARD_CONF}({conf})"
+    return None
+
+
+def _cap_cards_confidence(picks: list[dict]) -> None:
+    """Cards picks stay at Media (3) unless every Máxima rule passes. Run before the
+    Máxima pass; the label itself is still decided only by _maxima_block."""
+    for p in picks:
+        if (p.get("sport") or "football") != "football" or (p.get("market") or "").lower() not in CARDS_MARKETS:
+            continue
+        if _maxima_block(p) is not None and int(p.get("confidence") or 0) > CONF_MEDIA:
+            p["confidence"] = CONF_MEDIA
+            p["confidence_capped"] = "tarjetas"
+
+
 def _rank_top(candidates: list[dict], limit: int = 5) -> list[dict]:
     """Quality over quantity: rank by edge x confidence, cap picks per match."""
     seen = set()
     per_fixture: dict = {}
+    cards_taken = 0
     ranked = []
-    for cand in sorted(candidates, key=lambda c: (-(c.get("score") or 0), -(c.get("games") or 0))):
+
+    def _key(c):
+        bonus = MARKET_RANK_BONUS.get((c.get("market") or "").lower(), 1.0) if c.get("sport") == "football" else 1.0
+        return (-((c.get("score") or 0) * bonus), -(c.get("games") or 0))
+
+    for cand in sorted(candidates, key=_key):
         # Football value picks must have a verified bookmaker market and an edge in range.
         if cand.get("sport") == "football":
             if not cand.get("odds_verified"):
                 continue
             edge = cand.get("edge")
             if edge is None or edge < MIN_EDGE or edge > MAX_EDGE:
+                continue
+            # Cards: decide on the confidence the pick would have if it passes Máxima.
+            probe = dict(cand)
+            if (cand.get("market") or "").lower() in CARDS_MARKETS and _maxima_block(cand) is not None:
+                probe["confidence"] = min(int(cand.get("confidence") or 0), CONF_MEDIA)
+            if _v12_football_block(probe):
+                continue
+            if (cand.get("market") or "").lower() in CARDS_MARKETS and cards_taken >= MAX_CARDS_PICKS_PER_CARD:
                 continue
         fid = cand.get("fixture_id") or cand.get("match")
         key = (fid, cand.get("market"), cand.get("entity"))
@@ -1890,6 +1960,8 @@ def _rank_top(candidates: list[dict], limit: int = 5) -> list[dict]:
             continue
         seen.add(key)
         per_fixture[fid] = per_fixture.get(fid, 0) + 1
+        if cand.get("sport") == "football" and (cand.get("market") or "").lower() in CARDS_MARKETS:
+            cards_taken += 1
         ranked.append(cand)
         if len(ranked) >= limit:
             break
@@ -1897,7 +1969,6 @@ def _rank_top(candidates: list[dict], limit: int = 5) -> list[dict]:
         pick["rank"] = i
         pick.pop("score", None)
     return ranked
-
 
 
 def _sample_recent_hits(pick: dict) -> bool:
@@ -2159,8 +2230,26 @@ def _build_football(league_id: Optional[int]) -> dict:
     candidates = []
     analyzed = probed = 0
     budget_stop = False
+    # v12 phase 1: odds first. One cached /odds call per fixture (the day's fixture list
+    # itself cost 2 calls); a match with no bookmaker market is never analyzed.
+    eligible = []
     for fx in pickable:
-        if analyzed >= max_analyzed or probed >= max_probes:
+        if probed >= max_probes:
+            break
+        left = fm.cycle_calls_left()
+        if left is not None and left < 5:
+            budget_stop = True
+            break
+        if not fm.background_fetches_allowed() and fm.get_request_mode() == "background":
+            budget_stop = True
+            break
+        probed += 1
+        if get_fixture_odds(fx.get("fixture_id")):
+            eligible.append(fx)
+    # Phase 2: analyze the fixtures that have odds, league tier then kickoff order,
+    # so the earliest matches are always covered first if the budget runs out.
+    for fx in eligible:
+        if analyzed >= max_analyzed:
             break
         left = fm.cycle_calls_left()
         if left is not None and left < FIXTURE_CALL_RESERVE:
@@ -2169,15 +2258,13 @@ def _build_football(league_id: Optional[int]) -> dict:
         if not fm.background_fetches_allowed() and fm.get_request_mode() == "background":
             budget_stop = True
             break
-        probed += 1
-        if not get_fixture_odds(fx.get("fixture_id")):
-            continue
         analyzed += 1
         candidates.extend(_picks_for_football_fixture(fx))
     picks = _rank_top(candidates, FOOTBALL_DAILY_CAP)
     ai = bool(os.getenv("XAI_API_KEY"))
     if picks:
         picks = _explain_with_grok(picks)
+    _cap_cards_confidence(picks)
     picks = _apply_maxima_confianza(picks)
     picks = _mark_top3(picks)
     first_ko = None
@@ -2189,6 +2276,7 @@ def _build_football(league_id: Optional[int]) -> dict:
         "fixtures_today": len(fixtures),
         "pickable": len(pickable),
         "odds_probed": probed,
+        "with_odds": len(eligible),
         "analyzed": analyzed,
         "budget_stop": budget_stop,
         "complete": not budget_stop,
@@ -2674,6 +2762,37 @@ def get_warmup_status() -> dict:
     return dict(LAST_WARMUP)
 
 
+def _football_card_published() -> bool:
+    """True once today's football card is frozen in history (never changes after that)."""
+    try:
+        return any((r.get("sport") or "").lower() == "football" for r in _history_rows_today())
+    except Exception:
+        return False
+
+
+def _warm_cycle_cap(remaining) -> int:
+    """v12: the cycle that builds the day's card may use up to CARD_BUILD_CALL_CAP calls as
+    long as CARD_BUILD_RESERVE calls stay untouched. Once the card is frozen (or the count
+    is unknown) the normal per-cycle cap applies."""
+    base = fm.CYCLE_CALL_CAP
+    if remaining is None or _football_card_published():
+        return base
+    return int(max(base, min(CARD_BUILD_CALL_CAP, int(remaining) - CARD_BUILD_RESERVE)))
+
+
+def _football_scan_complete() -> bool:
+    """True when today's cached football scan covered every eligible match."""
+    try:
+        found = _cache_lookup(_cache_key("football", None, _today(), "auto"), allow_stale=True)
+    except Exception:
+        return False
+    data = (found or {}).get("data") if found else None
+    if not isinstance(data, dict):
+        return False
+    cov = data.get("coverage") or {}
+    return bool(cov.get("complete")) and data.get("window", "today") == "today"
+
+
 def warm_picks_cache(force: bool = False) -> dict:
     """Precompute NBA, each football league, then Todos. Reuses fixture/slate cache."""
     started = time.time()
@@ -2700,11 +2819,17 @@ def warm_picks_cache(force: bool = False) -> dict:
                 print(f"HBA-QUOTA skip full warmup, serve cache/history remaining={remaining}", flush=True)
                 return report
 
-        fm.begin_call_cycle("warmup", cap=fm.CYCLE_CALL_CAP)
+        cycle_cap = _warm_cycle_cap(remaining)
+        fm.begin_call_cycle("warmup", cap=cycle_cap)
+        print(f"HBA-QUOTA warmup cap={cycle_cap} remaining={remaining} card_published={_football_card_published()}", flush=True)
 
         def _one(sport: str, league_id: Optional[int]):
             if not fm.cycle_budget_left() or not fm.background_fetches_allowed():
                 return "skipped", f"{sport}:{league_id or 'all'}:quota"
+            # v12: the football card is frozen once published, so re-scanning football
+            # (main or per-league) only burns quota. NBA and the Todos assembly still run.
+            if sport == "football" and _football_card_published():
+                return "skipped", f"{sport}:{league_id or 'all'}:frozen"
             key = _cache_key(sport, league_id, _today(), "auto")
             found = _cache_lookup(key, allow_stale=False)
             if found and not force:
@@ -2849,8 +2974,18 @@ def start_picks_background():
             force = allow_bg and ((not first and daytime) or new_day or morning or missing_today)
             if remaining is not None and remaining < 2000:
                 force = False
+            # v12: overnight, once today's football scan is done (card published or the
+            # scan is complete), only grade: no warmup, no football API calls beyond grading.
+            overnight = now.hour < 7
+            grade_only = bool(
+                overnight and not new_day and not missing_today
+                and last_forced_date == today
+                and (_football_card_published() or _football_scan_complete())
+            )
             try:
-                if allow_bg:
+                if grade_only:
+                    pass
+                elif allow_bg:
                     warm_picks_cache(force=force)
                 else:
                     print(f"HBA-QUOTA skip background loop remaining={remaining}", flush=True)
@@ -2871,7 +3006,9 @@ def start_picks_background():
             first = False
             now = datetime.now(BOGOTA)
             if last_forced_date == _today() and now.hour < 7 and _has_today_slate():
-                delay = _seconds_until_clock(7, 0)
+                # v12: wake every 30 min overnight so night matches are graded ~60 min
+                # after full time (the grader itself waits until FT + 60 min).
+                delay = min(OVERNIGHT_GRADE_EVERY, _seconds_until_clock(7, 0))
             else:
                 delay = min(SLATE_TTL, _seconds_until_clock(0, 5), _seconds_until_clock(7, 0))
             time.sleep(max(15, delay))

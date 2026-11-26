@@ -72,19 +72,30 @@ def pick_key(date_str, sport, match, market_label, selection, line) -> str:
     return "|".join(str(p).strip() for p in parts)
 
 
+def _valid_odd(odd) -> Optional[float]:
+    try:
+        val = float(odd)
+    except (TypeError, ValueError):
+        return None
+    return val if val > 1.0 else None
+
+
 def units_for(result: Optional[str], odd) -> Optional[float]:
+    """v12: units come from odds-backed picks only. A pick without a real bookmaker
+    price (e.g. NBA props with an estimated line) never moves units, win or lose;
+    it still counts in the W/L record."""
     result = (result or "").lower()
-    if result == "perdido":
-        return -1.0
     if result == "nulo":
         return 0.0
     if result == "pendiente":
         return None
+    price = _valid_odd(odd)
+    if price is None:
+        return None
+    if result == "perdido":
+        return -1.0
     if result == "ganado":
-        try:
-            return round(float(odd) - 1.0, 2)
-        except (TypeError, ValueError):
-            return None
+        return round(price - 1.0, 2)
     return None
 
 
@@ -667,6 +678,15 @@ def _fetch_football_final(fixture_id, force: bool = False):
 
 
 def _nba_row_for_pick(pick: dict) -> Optional[dict]:
+    return _nba_row_and_latest(pick)[0]
+
+
+NBA_GAMELOG_N = 20
+NBA_DNP_AFTER_H = 30
+
+
+def _nba_row_and_latest(pick: dict):
+    """(game row for the pick or None, newest game date in the player log or None)."""
     name = pick.get("entity") or ""
     # market_label is often "Name Prop"
     if not name and pick.get("market_label"):
@@ -674,11 +694,11 @@ def _nba_row_for_pick(pick: dict) -> Optional[dict]:
         name = " ".join(name)
     player_id = pick.get("entity_id")
     try:
-        df, full_name, _profile = nba.get_player_games(name, last_n=8, player_id=player_id)
+        df, full_name, _profile = nba.get_player_games(name, last_n=NBA_GAMELOG_N, player_id=player_id)
     except Exception:
-        return None
+        return None, None
     if df is None or getattr(df, "empty", True):
-        return None
+        return None, None
     date_str = str(pick.get("pick_date") or "")[:10]
     kick = str(pick.get("kickoff") or "")[:10]
     target_dates = {d for d in (date_str, kick) if d}
@@ -716,7 +736,28 @@ def _nba_row_for_pick(pick: dict) -> Optional[dict]:
             if game_date in target_dates:
                 best = rec
                 break
-    return best
+    latest = None
+    for rec in df.to_dict("records"):
+        raw_date = rec.get("date") or rec.get("GAME_DATE") or ""
+        game_date = raw_date.strftime("%Y-%m-%d") if hasattr(raw_date, "strftime") else str(raw_date)[:10]
+        if game_date and (latest is None or game_date > latest):
+            latest = game_date
+    return best, latest
+
+
+def _nba_dnp_confirmed(pick: dict, game: Optional[dict], latest: Optional[str]) -> bool:
+    """A prop on a player who did not play is void (nulo), but only once the game is
+    clearly over: 30+ h after tip-off and the player either has a 0-minute row or has
+    since logged a later game without a row for this one."""
+    dt = _kickoff_dt(pick.get("kickoff"))
+    if dt is None or datetime.now(BOGOTA) < dt + timedelta(hours=NBA_DNP_AFTER_H):
+        return False
+    if game is not None:
+        mins = _num(game.get("MIN") if game.get("MIN") is not None else game.get("min"))
+        return mins is not None and mins <= 0
+    if latest:
+        return latest > (dt + timedelta(days=1)).date().isoformat()
+    return False
 
 
 def grade_row(row: dict) -> dict:
@@ -734,8 +775,11 @@ def grade_row(row: dict) -> dict:
             return {"result": "pendiente", "note": "Esperando estadística final", "actual": None, "units": None}
         return evaluate_football(pick, item, stats)
     if sport == "nba":
-        game = _nba_row_for_pick(pick)
-        return evaluate_nba(pick, game)
+        game, latest = _nba_row_and_latest(pick)
+        graded = evaluate_nba(pick, game)
+        if graded.get("result") == "pendiente" and _nba_dnp_confirmed(pick, game, latest):
+            return {"result": "nulo", "note": "No jugó (DNP) · nulo", "actual": 0, "units": 0.0}
+        return graded
     return {"result": "pendiente", "note": "Deporte no graduable", "actual": None, "units": None}
 
 
