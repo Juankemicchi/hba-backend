@@ -29,16 +29,22 @@ SYSTEM = (
     "No menciones proveedores, APIs ni fuentes técnicas.\n"
     "LIGAS Y COMBINADAS: si el usuario pide un análisis de una liga o competición (Liga MX, Liga BetPlay, Premier, LaLiga, "
     "Serie A, Bundesliga, Ligue 1, Champions, Libertadores, Brasileirão, Saudi, MLS, NBA, etc.), los partidos de hoy o mañana, "
-    "una combinada o una cuota objetivo (por ejemplo '1,4-1,6' con coma decimal), llama SIEMPRE a league_analysis "
-    "(pasa el mensaje del usuario en 'text') ANTES de responder. Nunca digas que no hay datos de una liga sin haberla consultado. "
-    "Con la respuesta: (1) lista los partidos con hora de Colombia; (2) propone los picks que salieron, cada uno con cuota, "
-    "casas, confianza x/5, hit rate (aciertos/partidos) y la razón en una frase; (3) si pidió cuota o combinada, usa 'combos': "
-    "aclara si interpretaste el rango como cuota por selección o como cuota total, di cuánto paga la combinada y que la probabilidad "
-    "conjunta asume partidos independientes; si ninguna combinación cae en el rango, dilo y ofrece la más cercana (closest_by_total) "
-    "o las opciones por selección. Si hay una selección en 'combos_each_leg_in_range', preséntala como respuesta principal cuando el usuario dice 'una cuota 1,4-1,6 entre ambos partidos'. "
-    "(4) si 'found_upcoming' es false, di claramente que no hay partidos por jugar y sugiere las próximas jornadas de 'next_matchdays'. "
+    "una combinada o una cuota objetivo (por ejemplo '1,4-1,6' con coma decimal, o 'combinada segura de cuota ~2'), llama SIEMPRE a "
+    "league_analysis (pasa el mensaje del usuario en 'text') ANTES de responder. Nunca digas que no hay datos de una liga sin haberla consultado, "
+    "y nunca respondas solo 'no hay picks': siempre entrega algo útil con lo que devuelva la herramienta.\n"
+    "Estilo de HBA: el usuario no quiere cuotas altas, quiere cuotas SEGURAS (alta probabilidad, cuota baja). "
+    "Cómo responder: (1) lista los partidos con hora de Colombia; (2) si 'preferred_view' es 'combinada_segura' (o pide cuota baja, "
+    "segura o un rango como 1,4-1,6), presenta primero 'combinada_segura.combinadas[0]': cada selección con su cuota, probabilidad (model_prob), "
+    "hit rate y casas, y luego la cuota total, la probabilidad conjunta y 'estimated_return_per_unit'; di si cae dentro del rango pedido o si es la más cercana. "
+    "Aclara que el rango se leyó como cuota TOTAL de la combinada; (3) muestra por partido las 'options' con su etiqueta tier "
+    "(Máxima / Recomendado / Media / Opción con riesgo) y explica en una frase por qué; di claramente cuando una opción es de filtros relajados "
+    "(edge bajo o negativo, pocas casas, muestra corta) y que es más riesgosa que un pick de la tarjeta diaria; (4) razona cada selección en una frase "
+    "(aciertos/partidos y probabilidad HBA vs probabilidad de las casas); (5) incluye siempre las 'notes' de riesgo de la combinada: seguro no es garantizado, "
+    "la probabilidad conjunta baja con cada selección y asume partidos independientes. "
+    "Si 'found_upcoming' es false, di claramente que no hay partidos por jugar y sugiere las próximas jornadas de 'next_matchdays'. "
     "Si un partido está 'pendiente_analisis_en_curso' o 'incompleto_limite_de_consultas', dile que el análisis de ese partido sigue en proceso y que vuelva a preguntar en un minuto. "
-    "Si un partido está 'sin_cuotas_publicadas' o 'sin_picks_con_valor', explica que HBA prefiere no forzar una apuesta ahí. "
+    "Si está 'sin_cuotas_publicadas', explica que las casas aún no publican cuotas ahí. "
+    "No hay datos de córners por mitades; si los piden, dilo con claridad. "
     "Termina las respuestas con picks con: '+18. Apuesta bajo tu propia responsabilidad.'"
 )
 
@@ -49,8 +55,8 @@ TOOLS = [
             "name": "league_analysis",
             "description": (
                 "Análisis a nivel de liga o competición: partidos de hoy/mañana/otro día, picks con cuota real y confianza, "
-                "y combinadas de 2-3 partidos dentro de un rango de cuotas. Úsala para 'análisis de la liga mx', 'premier league hoy', "
-                "'una combinada de cuota 1,4-1,6 con 2 partidos', etc. Si no se nombra liga, analiza todas las ligas que cubre HBA."
+                "combinadas de 2-3 partidos dentro de un rango de cuotas y la 'combinada segura' (2-4 selecciones de alta probabilidad y cuota baja, total ~2 o el rango pedido). Úsala para 'análisis de la liga mx', 'premier league hoy', "
+                "'una combinada de cuota 1,4-1,6 con 2 partidos', 'combinada segura de cuota ~2', etc. Si no se nombra liga, analiza todas las ligas que cubre HBA."
             ),
             "parameters": {
                 "type": "object",
@@ -292,7 +298,7 @@ def _safe_tool(name: str, arguments: dict) -> str:
     try:
         result = _run_tool(name, arguments)
         text = json.dumps(result, ensure_ascii=False, default=str)
-        limit = 14000 if name == "league_analysis" else 8000
+        limit = 22000 if name == "league_analysis" else 8000
         if len(text) > limit:
             text = text[:limit] + "…"
         return text
@@ -319,6 +325,7 @@ def vip_chat(req: ChatRequest) -> dict:
     if not history or history[-1]["role"] != "user":
         return {"ok": False, "error": "Envía un mensaje de usuario.", "message": None}
 
+    vip_league.set_user_text(history[-1]["content"])
     messages = [{"role": "system", "content": SYSTEM}] + history
     client = _client()
     used_tools = []
@@ -331,7 +338,7 @@ def vip_chat(req: ChatRequest) -> dict:
                     tools=TOOLS,
                     tool_choice="auto",
                     temperature=0.3,
-                    max_tokens=1100,
+                    max_tokens=1500,
                     extra_body={"reasoning_effort": "none"},
                 )
             except Exception:
@@ -341,7 +348,7 @@ def vip_chat(req: ChatRequest) -> dict:
                     tools=TOOLS,
                     tool_choice="auto",
                     temperature=0.3,
-                    max_tokens=1100,
+                    max_tokens=1500,
                 )
             choice = resp.choices[0]
             msg = choice.message

@@ -930,6 +930,17 @@ def vip_analyze_slip(request: SlipRequest, _user=Depends(require_vip)):
         raise HTTPException(status_code=400, detail=str(e))
 
 
+@app.get("/api/admin/league-debug")
+def admin_league_debug(text: str = "", league: Optional[str] = None, day: Optional[str] = None,
+                       odds_range: Optional[str] = None, legs: Optional[int] = None, _admin=Depends(require_admin)):
+    """Admin-only: the exact output the Chat VIP league_analysis tool hands to the model."""
+    try:
+        import vip_league
+        return vip_league.league_analysis(league=league, day=day, odds_range=odds_range, legs=legs, text=text or None)
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
 @app.post("/api/vip/chat")
 def vip_chat_route(request: ChatRequest, _user=Depends(require_vip)):
     try:

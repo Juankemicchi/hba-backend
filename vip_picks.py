@@ -917,6 +917,31 @@ MAX_CARDS_PICKS_PER_CARD = 1
 FOOTBALL_MIN_CARD_CONF = 4
 # v12: a price built from < 3 bookmakers is a thin consensus (books<3 went 6-6, -2.25u).
 MIN_BOOKS_CARD = 3
+
+# v13: relaxed analysis tier used ONLY by Chat VIP league requests. It never touches the
+# fixed daily card: the flag is thread-local, off by default, and results are cached apart.
+_relax = threading.local()
+RELAX_MIN_HIT = 50.0
+RELAX_MIN_OPP_SUPPORT = 45.0
+RELAX_MATCH_SIDE_MIN = 45.0
+RELAX_MIN_ODD = 1.25
+RELAX_MIN_EDGE = -6.0
+
+
+def _relaxed() -> bool:
+    return bool(getattr(_relax, "on", False))
+
+
+def _g_min_hit() -> float:
+    return RELAX_MIN_HIT if _relaxed() else MIN_HIT
+
+
+def _g_min_opp() -> float:
+    return RELAX_MIN_OPP_SUPPORT if _relaxed() else MIN_OPP_SUPPORT
+
+
+def _g_side_min() -> float:
+    return RELAX_MATCH_SIDE_MIN if _relaxed() else MATCH_SIDE_MIN
 # Mild prior for markets with a positive record so far (corners 8-2, BTTS 3-0). Ordering only;
 # never lets a pick past a filter.
 MARKET_RANK_BONUS = {"corners_total": 1.10, "corners_for": 1.10, "corners_against": 1.10, "btts": 1.10}
@@ -1087,6 +1112,19 @@ def _parse_odds_value(raw, bet_id: int) -> Optional[tuple[str, Optional[float], 
 
 def _consensus_odds(pairs: list[tuple[float, str]]) -> Optional[dict]:
     """Average book odds after dropping outliers. Need 3 books, or 2 that agree within 10%."""
+    if _relaxed() and pairs:
+        # v13 relaxed tier: a single bookmaker is enough (the book count is reported, never hidden).
+        r_odds = [o for o, _ in pairs]
+        r_med = statistics.median(r_odds)
+        r_kept = [(o, b) for o, b in pairs if r_med > 0 and abs(o - r_med) / r_med <= OUTLIER_DEV] or list(pairs)
+        r_list = [o for o, _ in r_kept]
+        return {
+            "avg": round(sum(r_list) / len(r_list), 2),
+            "min": round(min(r_list), 2),
+            "max": round(max(r_list), 2),
+            "n": len(r_list),
+            "books": sorted({b for _, b in r_kept}),
+        }
     if len(pairs) < MIN_BOOKS_PAIR:
         return None
     odds = [o for o, _ in pairs]
@@ -1274,7 +1312,9 @@ def _attach_odds(cand: dict, info: Optional[dict], odds_index: Optional[dict] = 
     with the no-vig market probability. Publish only if edge >= MIN_EDGE p.p."""
     if not info or not info.get("verified"):
         return None
-    if info.get("n", 0) < MIN_BOOKS_CARD or info.get("avg", 0) < MIN_ODD:
+    relaxed = _relaxed()
+    if info.get("n", 0) < (1 if relaxed else MIN_BOOKS_CARD) or info.get("avg", 0) < (
+            getattr(_relax, "min_odd", RELAX_MIN_ODD) if relaxed else MIN_ODD):
         return None
     avg = float(info["avg"])
     implied = 100.0 / avg
@@ -1293,7 +1333,10 @@ def _attach_odds(cand: dict, info: Optional[dict], odds_index: Optional[dict] = 
     p_model = 0.5 * p_emp + 0.5 * p_bayes
     raw_edge = round(hit - fair, 1)
     edge = round(p_model - fair, 1)
-    if edge < MIN_EDGE or edge > MAX_EDGE:
+    if relaxed:
+        if edge < getattr(_relax, "min_edge", RELAX_MIN_EDGE):
+            return None
+    elif edge < MIN_EDGE or edge > MAX_EDGE:
         return None
     opp_support = model.get("opp_support")
     venue_fallback = bool(model.get("venue_fallback"))
@@ -1304,7 +1347,7 @@ def _attach_odds(cand: dict, info: Optional[dict], odds_index: Optional[dict] = 
         # v12: the book prices this under as risky. Keep it only with confidence 5 and a
         # real edge, otherwise drop it. It can never wear the Máxima label.
         if (p_model < UNDER_GOALS_HIGH_ODD_MIN_MODEL or conf < UNDER_GOALS_HIGH_ODD_MIN_CONF
-                or edge < UNDER_GOALS_HIGH_ODD_MIN_EDGE):
+                or edge < UNDER_GOALS_HIGH_ODD_MIN_EDGE) and not relaxed:
             return None
         cand["under_goals_high_odd"] = True
     cand["avg_odd"] = avg
@@ -1356,13 +1399,13 @@ def _build_ou_candidate(fx, values, line, side, market, label, entity, entity_id
     venue_fallback, strength_gap."""
     ctx = ctx or {}
     hits, games, hit = _hit_at_line(values, line, side)
-    if games < MIN_GAMES or hit < MIN_HIT:
+    if games < MIN_GAMES or hit < _g_min_hit():
         return None
     model = {"hits": hits, "games": games, "venue_fallback": ctx.get("venue_fallback")}
     opp_values = ctx.get("opp_values")
     if opp_values is not None:
         o_hits, o_games, o_rate = _hit_at_line(opp_values, line, side)
-        if o_games < MIN_GAMES or o_rate < MIN_OPP_SUPPORT:
+        if o_games < MIN_GAMES or o_rate < _g_min_opp():
             return None
         model.update({
             "hits": hits + o_hits,
@@ -1375,7 +1418,7 @@ def _build_ou_candidate(fx, values, line, side, market, label, entity, entity_id
         rates = []
         for vals in side_values:
             _h, g, r = _hit_at_line(vals, line, side)
-            if g < MIN_GAMES or r < MATCH_SIDE_MIN:
+            if g < MIN_GAMES or r < _g_side_min():
                 return None
             rates.append(r)
         model["opp_support"] = min(rates)
@@ -1453,6 +1496,338 @@ def _picks_for_football_fixture(fx: dict) -> list[dict]:
         with _fixture_picks_lock:
             _fixture_picks_cache[fx_key] = {"ts": time.time(), "data": copy.deepcopy(result)}
     return result
+
+
+def picks_for_football_fixture_relaxed(fx: dict) -> list[dict]:
+    """v13 (Chat VIP only): every candidate the engine can price for this fixture, with the
+    value gates relaxed. Cached apart from the card's strict per-fixture picks."""
+    fid = fx.get("fixture_id")
+    fx_key = f"fxr|{_today()}|{fid}" if fid else None
+    if fx_key:
+        with _fixture_picks_lock:
+            item = _fixture_picks_cache.get(fx_key)
+            if item and time.time() - item.get("ts", 0) < SLATE_TTL:
+                return copy.deepcopy(item.get("data") or [])
+    skips_before = fm.skip_counter()
+    _relax.on = True
+    try:
+        result = _picks_for_football_fixture_compute(fx)
+    finally:
+        _relax.on = False
+    if fm.skip_counter() > skips_before:
+        return result
+    if fx_key:
+        with _fixture_picks_lock:
+            _fixture_picks_cache[fx_key] = {"ts": time.time(), "data": copy.deepcopy(result)}
+    return result
+
+
+
+# ---------------------------------------------------------------- v13 safe legs (Chat VIP only)
+EXTRA_DC_ID, EXTRA_DNB_ID, EXTRA_AH_ID, EXTRA_EH_ID = 12, 2, 4, 9
+_HC_VALUE_RE = re.compile(r"^(Home|Away)\s*([+-]?\d+(?:\.\d+)?)$", re.I)
+
+
+def get_fixture_odds_extra(fixture_id) -> dict:
+    """Double chance, draw no bet, Asian handicap (.5 / whole lines) and European handicap
+    (whole lines) from the same cached /odds payload (no extra API call).
+    Keys: ("dc","1X"|"X2"|"12"), ("dnb","Home"|"Away"), ("ah","Home"|"Away",line), ("eh","Home"|"Away",line)."""
+    if not fixture_id:
+        return {}
+    try:
+        data = fm.api_get("/odds", {"fixture": int(fixture_id)}, ttl=SLATE_TTL)
+    except Exception:
+        return {}
+    item = (data.get("response") or [None])[0] or {}
+    pool: dict = {}
+    for book in item.get("bookmakers") or []:
+        bname = book.get("name") or "book"
+        for bet in book.get("bets") or []:
+            try:
+                bid = int(bet.get("id"))
+            except (TypeError, ValueError):
+                continue
+            nm = (bet.get("name") or "").strip().casefold()
+            kind = None
+            if bid == EXTRA_DC_ID and "double chance" in nm:
+                kind = "dc"
+            elif bid == EXTRA_DNB_ID and nm == "home/away":
+                kind = "dnb"
+            elif bid == EXTRA_AH_ID and nm == "asian handicap":
+                kind = "ah"
+            elif bid == EXTRA_EH_ID and nm == "handicap result":
+                kind = "eh"
+            if not kind:
+                continue
+            seen_keys = set()
+            for entry in bet.get("values") or []:
+                raw = str(entry.get("value") or "").strip()
+                odd = _parse_odd(entry.get("odd"))
+                if odd is None:
+                    continue
+                key = None
+                low = raw.casefold()
+                if kind == "dc":
+                    key = {"home/draw": ("dc", "1X"), "draw/away": ("dc", "X2"), "home/away": ("dc", "12")}.get(low)
+                elif kind == "dnb":
+                    if low in {"home", "away"}:
+                        key = ("dnb", low.capitalize())
+                else:
+                    m = _HC_VALUE_RE.fullmatch(raw)
+                    if m:
+                        line = float(m.group(2))
+                        if kind == "eh" and abs(line - round(line)) > 1e-9:
+                            continue
+                        if kind == "ah" and abs((line * 4) - round(line * 4)) > 1e-9:
+                            continue
+                        if kind == "ah" and abs(line * 2 - round(line * 2)) > 1e-9:
+                            continue  # quarter lines (split stakes) are not modelled
+                        key = (kind, m.group(1).capitalize(), line)
+                if key is None or (key, bname) in seen_keys:
+                    continue
+                seen_keys.add((key, bname))
+                pool.setdefault(key, []).append((odd, bname))
+    out = {}
+    prev = getattr(_relax, "on", False)
+    _relax.on = True
+    try:
+        for key, pairs in pool.items():
+            info = _consensus_odds(pairs)
+            if info:
+                out[key] = info
+    finally:
+        _relax.on = prev
+    return out
+
+
+def _fair_extra(extras: dict, key: tuple, avg: float) -> float:
+    """No-vig probability (%) for one extra-market selection."""
+    kind = key[0]
+    implied = 100.0 / avg
+    if kind == "dc":
+        infos = [extras.get(("dc", k)) for k in ("1X", "X2", "12")]
+        if all(infos):
+            total = sum(1.0 / float(i["avg"]) for i in infos) / 2.0
+            return 100.0 * (1.0 / avg) / total if total > 0 else implied
+        return implied / DEFAULT_MARGIN
+    if kind == "dnb":
+        other = extras.get(("dnb", "Away" if key[1] == "Home" else "Home"))
+        if other:
+            t = 1.0 / avg + 1.0 / float(other["avg"])
+            return 100.0 * (1.0 / avg) / t
+        return implied / DEFAULT_MARGIN
+    if kind == "ah":
+        opp = extras.get(("ah", "Away" if key[1] == "Home" else "Home", -key[2]))
+        if opp:
+            t = 1.0 / avg + 1.0 / float(opp["avg"])
+            return 100.0 * (1.0 / avg) / t
+        return implied / DEFAULT_MARGIN
+    return implied / 1.06
+
+
+def _margin_sample(home_a: dict, away_a: dict) -> list[float]:
+    """Home-team goal margin samples: home team's home games + away team's away games (negated)."""
+    out = []
+    for r in _rows_with(home_a, "goals_for"):
+        if r.get("goals_against") is not None:
+            out.append(float(r["goals_for"]) - float(r["goals_against"]))
+    for r in _rows_with(away_a, "goals_for"):
+        if r.get("goals_against") is not None:
+            out.append(-(float(r["goals_for"]) - float(r["goals_against"])))
+    return out
+
+
+def _extra_candidates(fx: dict, home_a: dict, away_a: dict, extras: dict, any_fallback: bool) -> list[dict]:
+    X = _margin_sample(home_a, away_a)
+    n = len(X)
+    if n < 2 * MIN_GAMES or not extras:
+        return []
+    home, away = fx.get("home"), fx.get("away")
+    out = []
+    for key, info in extras.items():
+        kind = key[0]
+        avg = float(info["avg"])
+        if kind == "dc":
+            sel = key[1]
+            win = sum(1 for x in X if (x >= 0 if sel == "1X" else x <= 0 if sel == "X2" else x != 0))
+            push = 0
+            loss = n - win
+            label = "Doble oportunidad"
+            selection = {"1X": f"{home} o empate (1X)", "X2": f"{away} o empate (X2)", "12": f"{home} o {away} (sin empate, 12)"}[sel]
+            line = None
+            entity = home if sel == "1X" else away if sel == "X2" else f"{home} / {away}"
+            side = "home" if sel == "1X" else "away" if sel == "X2" else "match"
+        elif kind == "dnb":
+            side_name, line = key[1], None
+            sign = 1 if side_name == "Home" else -1
+            win = sum(1 for x in X if sign * x > 0)
+            push = sum(1 for x in X if x == 0)
+            loss = n - win - push
+            label = "Empate no apuesta"
+            selection = f"{home if side_name == 'Home' else away} (empate = devuelve)"
+            entity = home if side_name == "Home" else away
+            side = side_name.lower()
+        else:
+            side_name, line = key[1], key[2]
+            sign = 1 if side_name == "Home" else -1
+            win = sum(1 for x in X if sign * x + line > 1e-9)
+            push = sum(1 for x in X if abs(sign * x + line) <= 1e-9) if kind == "ah" else 0
+            loss = n - win - push
+            label = "Hándicap asiático" if kind == "ah" else "Hándicap europeo"
+            tn = home if side_name == "Home" else away
+            selection = f"{tn} {line:+g}"
+            entity = tn
+            side = side_name.lower()
+        if kind == "eh":
+            cond_n = n
+            cond_win = win
+        else:
+            cond_n = win + loss
+            cond_win = win
+        if cond_n <= 0:
+            continue
+        fair = _fair_extra(extras, key, avg)
+        p_cond_emp = 100.0 * cond_win / cond_n
+        p_cond = 0.5 * p_cond_emp + 0.5 * _shrunk_hit(cond_win, cond_n, fair)
+        push_rate = push / n
+        p_nl = 100.0 * (1.0 - (1.0 - p_cond / 100.0) * (1.0 - push_rate))
+        edge = round(p_cond - fair, 1)
+        hit_nl = round(100.0 * (win + push) / n, 1)
+        conf = _confidence_v8(p_nl, hit_nl, n, None, edge + MIN_EDGE)  # no opponent split: capped at 4 below
+        conf = min(conf, CONF_ALTA)
+        if any_fallback:
+            conf = min(conf, CONF_ALTA)
+        cand = _base_pick(
+            fx,
+            market={"dc": "double_chance", "dnb": "dnb", "ah": "asian_handicap", "eh": "euro_handicap"}[kind],
+            market_label=label, selection=selection, line=line,
+            hit_rate=hit_nl, hits=win + push, games=n, sample_size=n,
+            entity=entity, entity_id=fx.get("home_id") if side == "home" else fx.get("away_id"), entity_side=side,
+            note="Margen de goles: partidos del local en casa y del visitante fuera (el rival en espejo).",
+        )
+        cand.update({
+            "avg_odd": round(avg, 2), "odd_min": info["min"], "odd_max": info["max"],
+            "bookmakers": info["n"], "bookmaker_names": info.get("books") or [],
+            "implied_prob": round(100.0 / avg, 1), "fair_prob": round(fair, 1),
+            "model_prob": round(p_nl, 1), "edge": edge, "odds_verified": True,
+            "confidence": conf, "risk": _risk(p_nl, n),
+            "push_refund": bool(push), "push_rate": round(100.0 * push_rate, 1),
+            "venue_split": not any_fallback, "extra_market": True,
+        })
+        out.append(cand)
+    return out
+
+
+def safe_candidates_for_fixture(fx: dict) -> list[dict]:
+    """v13 (Chat VIP 'combinada segura'): high-probability, low-priced legs for one fixture.
+    Every offered .5 line of goals / corners / cards (match and team totals), plus double chance,
+    draw no bet and handicaps. Real bookmaker odds only; never used by the daily card."""
+    fid = fx.get("fixture_id")
+    fx_key = f"fxs|{_today()}|{fid}" if fid else None
+    if fx_key:
+        with _fixture_picks_lock:
+            item = _fixture_picks_cache.get(fx_key)
+            if item and time.time() - item.get("ts", 0) < SLATE_TTL:
+                return copy.deepcopy(item.get("data") or [])
+    skips_before = fm.skip_counter()
+    _relax.on, _relax.min_odd, _relax.min_edge = True, SAFE_MIN_ODD, SAFE_MIN_EDGE
+    try:
+        result = _safe_candidates_compute(fx)
+    finally:
+        _relax.on = False
+        _relax.min_odd, _relax.min_edge = RELAX_MIN_ODD, RELAX_MIN_EDGE
+    if fm.skip_counter() > skips_before:
+        return result
+    if fx_key:
+        with _fixture_picks_lock:
+            _fixture_picks_cache[fx_key] = {"ts": time.time(), "data": copy.deepcopy(result)}
+    return result
+
+
+SAFE_MIN_ODD = 1.08
+SAFE_MIN_EDGE = -8.0
+SAFE_MAX_ODD = 1.75
+SAFE_MIN_MODEL = 65.0
+
+
+def _all_half_lines(odds_index: dict, bet_id: Optional[int]) -> list[float]:
+    table = (odds_index or {}).get(int(bet_id)) or {}
+    lines = {ln for (_s, ln) in table if ln is not None and abs(ln - int(ln) - 0.5) < 0.01}
+    return sorted(lines)
+
+
+def _safe_candidates_compute(fx: dict) -> list[dict]:
+    home_id, away_id, league_id = fx.get("home_id"), fx.get("away_id"), fx.get("league_id")
+    if not home_id or not away_id or not league_id:
+        return []
+    odds_index = get_fixture_odds(fx.get("fixture_id"))
+    extras = get_fixture_odds_extra(fx.get("fixture_id"))
+    if not odds_index and not extras:
+        return []
+    home_a, home_fb = _venue_analysis(home_id, league_id, "home")
+    away_a, away_fb = _venue_analysis(away_id, league_id, "away")
+    if not home_a or not away_a:
+        return []
+    any_fb = home_fb or away_fb
+    home_name, away_name = fx.get("home"), fx.get("away")
+    s_home, s_away = _strength(home_a), _strength(away_a)
+    cands: list[dict] = []
+    for key, spec in MATCH_MARKETS.items():
+        hv = _match_values(home_a, spec["row_key"])
+        av = _match_values(away_a, spec["row_key"])
+        if len(hv) < MIN_GAMES or len(av) < MIN_GAMES:
+            continue
+        for line in _all_half_lines(odds_index, spec["bet_id"]):
+            for side in ("Over", "Under"):
+                info = _odds_lookup(odds_index, spec["bet_id"], side, line)
+                if not info or not (SAFE_MIN_ODD <= float(info.get("avg") or 0) <= SAFE_MAX_ODD):
+                    continue
+                c = _build_ou_candidate(
+                    fx, hv + av, line, side, key, spec["label"], f"{home_name} / {away_name}", fx.get("fixture_id"),
+                    "match", fx.get("home_logo"), "Muestra de ambos equipos (local en casa, visitante fuera).",
+                    info, odds_index=odds_index, ctx={"side_values": [hv, av], "venue_fallback": any_fb},
+                )
+                if c:
+                    cands.append(c)
+    for analysis, opp_a, side, team_name, team_id, gap in (
+        (home_a, away_a, "home", home_name, home_id, None if s_home is None or s_away is None else round(s_home - s_away, 2)),
+        (away_a, home_a, "away", away_name, away_id, None if s_home is None or s_away is None else round(s_away - s_home, 2)),
+    ):
+        bet_key = "bet_home" if side == "home" else "bet_away"
+        for key in ("goals_for", "corners_for"):
+            spec = TEAM_MARKETS_VIP[key]
+            values = _match_values(analysis, spec["row_key"])
+            opp_values = _match_values(opp_a, spec["opp_key"])
+            if len(values) < MIN_GAMES or len(opp_values) < MIN_GAMES:
+                continue
+            for line in _all_half_lines(odds_index, spec[bet_key]):
+                for sd in ("Over", "Under"):
+                    info = _odds_lookup(odds_index, spec[bet_key], sd, line)
+                    if not info or not (SAFE_MIN_ODD <= float(info.get("avg") or 0) <= SAFE_MAX_ODD):
+                        continue
+                    c = _build_ou_candidate(
+                        fx, values, line, sd, key, f"{team_name} {spec['label']}", team_name, team_id, side,
+                        fx.get("home_logo") if side == "home" else fx.get("away_logo"),
+                        "Mercado del equipo y espejo del rival.", info, odds_index=odds_index,
+                        ctx={"opp_values": opp_values, "venue_fallback": any_fb,
+                             "strength_gap": gap if key in {"goals_for", "corners_for"} else None},
+                    )
+                    if c:
+                        cands.append(c)
+    cands.extend(_extra_candidates(fx, home_a, away_a, extras, any_fb))
+    keep = []
+    for c in cands:
+        try:
+            odd = float(c.get("avg_odd") or 0)
+            mp = float(c.get("model_prob") or 0)
+        except (TypeError, ValueError):
+            continue
+        if SAFE_MIN_ODD <= odd <= SAFE_MAX_ODD and mp >= SAFE_MIN_MODEL:
+            for k in ("sample_values", "recent_flags", "recent_values", "logo"):
+                c.pop(k, None)
+            keep.append(c)
+    return keep
+
 
 
 def _venue_analysis(team_id: int, league_id: int, venue: str) -> tuple[Optional[dict], bool]:
@@ -1555,12 +1930,12 @@ def _picks_for_football_fixture_compute(fx: dict) -> list[dict]:
     if len(hv) >= MIN_GAMES and len(av) >= MIN_GAMES:
         h_yes, a_yes = 100.0 * sum(hv) / len(hv), 100.0 * sum(av) / len(av)
         for side, odds_side, h_rate, a_rate in (("Sí", "Yes", h_yes, a_yes), ("No", "No", 100 - h_yes, 100 - a_yes)):
-            if min(h_rate, a_rate) < MATCH_SIDE_MIN:
+            if min(h_rate, a_rate) < _g_side_min():
                 continue
             games = len(hv) + len(av)
             hits = int(round(h_rate / 100.0 * len(hv) + a_rate / 100.0 * len(av)))
             hit = round(100.0 * hits / games, 1)
-            if hit < MIN_HIT:
+            if hit < _g_min_hit():
                 continue
             cand = _base_pick(
                 fx,
@@ -1601,7 +1976,7 @@ def _picks_for_football_fixture_compute(fx: dict) -> list[dict]:
         opp_losses = sum(1 for r in opp_rows if r.get("result") == "L")
         rate = round(100.0 * wins / games, 1)
         opp_loss_rate = 100.0 * opp_losses / opp_games
-        if rate < MIN_HIT or opp_loss_rate < 45:
+        if rate < _g_min_hit() or opp_loss_rate < 45:
             continue
         if s_me is None or s_opp is None or s_me <= s_opp:
             continue

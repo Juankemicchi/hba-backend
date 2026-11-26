@@ -25,7 +25,7 @@ import vip_picks as vp
 
 BOGOTA = vp.BOGOTA
 MAX_ANALYZED = 8             # fixtures analyzed per chat request
-CHAT_CYCLE_CAP = 280         # uncached API-Football calls one chat request may spend
+CHAT_CYCLE_CAP = 450         # uncached API-Football calls one chat request may spend
 COMPUTE_MIN_REMAINING = 1500  # below this the chat only reads caches / the published card
 WAIT_SECONDS = 70            # wait for fresh analyses; the rest finish in background and get cached
 LOOKAHEAD_DAYS = 7
@@ -143,12 +143,27 @@ def parse_odds_range(text: Optional[str]) -> Optional[tuple[float, float]]:
         decimals = "." in pair.group(1) or "." in pair.group(2)
         if decimals and 1.01 <= min(a, b) and max(a, b) <= 30:
             return (min(a, b), max(a, b))
-    single = re.search(r"cuota[^0-9]{0,12}(\d{1,2}\.\d+)", t) or re.search(r"(?<![\d.])(\d{1,2}\.\d+)\s*(?:de cuota|cuota)", t)
+    single = re.search(r"cuota[^0-9]{0,12}(\d{1,2}(?:\.\d+)?)(?![\d.]*\s*partidos)", t) or re.search(r"(?<![\d.])(\d{1,2}\.\d+)\s*(?:de cuota|cuota)", t)
     if single:
         v = float(single.group(1))
-        if 1.01 <= v <= 30:
-            return (round(max(1.01, v - 0.1), 2), round(v + 0.1, 2))
+        if 1.2 <= v <= 30:
+            return (round(max(1.01, v * 0.93), 2), round(v * 1.07, 2))
     return None
+
+
+def legs_specified(text: Optional[str]) -> Optional[int]:
+    t = _norm(text)
+    m = re.search(r"(\d)\s*(?:partidos|selecciones|patas|eventos|picks|legs)", t)
+    if m:
+        return max(2, min(int(m.group(1)), 4))
+    if "triple" in t or "tres partidos" in t:
+        return 3
+    if "doble" in t or "ambos" in t or "dos partidos" in t:
+        return 2
+    return None
+
+
+SAFE_RE = re.compile(r"segur|baja cuota|bajas cuotas|cuotas bajas|cuota baja|poco riesgo|bajo riesgo|conservador|ganar seguro|firme")
 
 
 def parse_legs(text: Optional[str], default: int = 2) -> int:
@@ -223,14 +238,17 @@ def _fx_state(fx: dict) -> str:
     return "por_jugar"
 
 
-def _cached_fixture_picks(fx: dict) -> Optional[list[dict]]:
+def _cached_fixture_picks(fx: dict) -> Optional[tuple[list[dict], list[dict]]]:
+    """(relaxed options, safe legs) already computed for this fixture (45-min in-memory cache)."""
     fid = fx.get("fixture_id")
     if not fid:
         return None
     with vp._fixture_picks_lock:
-        item = vp._fixture_picks_cache.get(f"fx|{vp._today()}|{fid}")
-        if item and time.time() - item.get("ts", 0) < vp.SLATE_TTL:
-            return copy.deepcopy(item.get("data") or [])
+        item_r = vp._fixture_picks_cache.get(f"fxr|{vp._today()}|{fid}")
+        item_s = vp._fixture_picks_cache.get(f"fxs|{vp._today()}|{fid}")
+        ok = lambda it: it and time.time() - it.get("ts", 0) < vp.SLATE_TTL
+        if ok(item_r) and ok(item_s):
+            return copy.deepcopy(item_r.get("data") or []), copy.deepcopy(item_s.get("data") or [])
     return None
 
 
@@ -249,31 +267,116 @@ def _frozen_by_fixture() -> dict:
     return out
 
 
-def _compute_worker(fx: dict) -> list[dict]:
+def _compute_worker(fx: dict) -> tuple[list[dict], list[dict]]:
     fm.set_request_mode("user_picks")
     try:
-        return vp._picks_for_football_fixture(fx)
+        relaxed = vp.picks_for_football_fixture_relaxed(fx)
+        safe = vp.safe_candidates_for_fixture(fx)  # reuses the same cached team samples and odds
+        return relaxed, safe
     finally:
         fm.set_request_mode("background")
 
 
-def _compact_pick(p: dict, in_card: bool = False) -> dict:
+TIER_RANK = {"Máxima": 0, "Recomendado": 1, "Media": 2, "Opción con riesgo": 3}
+
+
+def _f(v, default=0.0) -> float:
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return default
+
+
+def _card_filters_pass(c: dict) -> bool:
+    """Would this candidate be allowed on the fixed daily card? (Same rules, read-only.)"""
+    if not c.get("odds_verified"):
+        return False
+    market = (c.get("market") or "").lower()
+    edge, hit, conf = _f(c.get("edge")), _f(c.get("hit_rate")), int(_f(c.get("confidence")))
+    odd, books, games = _f(c.get("avg_odd")), int(_f(c.get("bookmakers"))), int(_f(c.get("games")))
+    if books < vp.MIN_BOOKS_CARD or odd < vp.MIN_ODD or games < vp.MIN_GAMES:
+        return False
+    if edge < vp.MIN_EDGE or edge > vp.MAX_EDGE or hit < vp.MIN_HIT:
+        return False
+    opp = c.get("opp_support")
+    if opp is not None:
+        thr = 45.0 if market == "1x2" else (vp.MATCH_SIDE_MIN if (market == "btts" or c.get("entity_side") == "match") else vp.MIN_OPP_SUPPORT)
+        if _f(opp) < thr:
+            return False
+    if c.get("under_goals_high_odd") and (
+            _f(c.get("model_prob")) < vp.UNDER_GOALS_HIGH_ODD_MIN_MODEL or conf < vp.UNDER_GOALS_HIGH_ODD_MIN_CONF
+            or edge < vp.UNDER_GOALS_HIGH_ODD_MIN_EDGE):
+        return False
+    probe = dict(c)
+    if market in vp.CARDS_MARKETS and vp._maxima_block(c) is not None:
+        probe["confidence"] = min(conf, vp.CONF_MEDIA)
+    return vp._v12_football_block(probe) is None
+
+
+def classify(c: dict) -> tuple[str, list[str]]:
+    """-> (tier, flags). Máxima only with every Máxima rule; Recomendado = card filters; else relaxed."""
+    flags: list[str] = []
+    edge = _f(c.get("edge"))
+    books = int(_f(c.get("bookmakers")))
+    conf = int(_f(c.get("confidence")))
+    if edge < 0:
+        flags.append("edge_negativo")
+    elif edge < vp.MIN_EDGE:
+        flags.append("edge_bajo")
+    if edge > vp.MAX_EDGE:
+        flags.append("edge_sospechosamente_alto")
+    if books < vp.MIN_BOOKS_CARD:
+        flags.append(f"solo_{books}_casa" + ("s" if books != 1 else ""))
+    if _f(c.get("games")) < 12:
+        flags.append("muestra_corta")
+    if c.get("venue_split") is False:
+        flags.append("sin_split_local_visitante")
+    if _f(c.get("avg_odd")) < vp.MIN_ODD:
+        flags.append("cuota_baja")
+    if _f(c.get("hit_rate")) < vp.MIN_HIT:
+        flags.append("hit_rate_bajo")
+    if c.get("under_goals_high_odd"):
+        flags.append("under_goles_cuota_alta")
+    try:
+        mx = vp._maxima_block(c) is None
+    except Exception:
+        mx = False
+    if mx:
+        return "Máxima", []
+    if _card_filters_pass(c):
+        return "Recomendado", flags
+    if conf >= vp.CONF_MEDIA and edge >= 0:
+        return "Media", flags
+    return "Opción con riesgo", flags
+
+
+def _opt_reason(p: dict) -> str:
+    line = p.get("line")
+    sel = p.get("selection")
+    what = f"{p.get('market_label')} {sel}" + (f" {line}" if line is not None else "")
+    hits, games, hit = p.get("hits"), p.get("games"), p.get("hit_rate")
+    txt = f"{p.get('entity')}: {what} se dio {hits}/{games} ({hit}%) en la muestra"
+    if p.get("opp_support") is not None:
+        txt += f"; el rival lo respalda en {round(_f(p['opp_support']))}%"
+    txt += (f". Probabilidad HBA {p.get('model_prob')}% vs {p.get('fair_prob')}% de las casas sin margen "
+            f"(edge {p.get('edge')} p.p.), cuota {p.get('avg_odd')} en {p.get('bookmakers')} casa(s).")
+    return txt
+
+
+def _option(p: dict, in_card: bool = False, tier: Optional[str] = None, flags: Optional[list] = None) -> dict:
     line = p.get("line")
     sel = p.get("selection")
     sel_txt = f"{sel} {line}".strip() if line is not None else str(sel or "")
-    reason = p.get("reason") if in_card and p.get("reason") else None
-    if not reason:
-        try:
-            reason = vp._statistical_reason(p)
-        except Exception:
-            reason = ""
-    hit, games = p.get("hit_rate"), p.get("games")
-    hits = p.get("hits")
+    if tier is None:
+        tier, flags = classify(p)
+    hits, games, hit = p.get("hits"), p.get("games"), p.get("hit_rate")
     if hits is None and hit is not None and games:
         try:
             hits = int(round(float(hit) * int(games) / 100.0))
         except (TypeError, ValueError):
             hits = None
+    odd = p.get("avg_odd") if p.get("avg_odd") is not None else p.get("odd")
+    reason = (p.get("reason") if in_card and p.get("reason") else None) or _opt_reason({**p, "hits": hits, "avg_odd": odd})
     return {
         "match": p.get("match"),
         "kickoff": p.get("kickoff"),
@@ -282,18 +385,18 @@ def _compact_pick(p: dict, in_card: bool = False) -> dict:
         "market": p.get("market_label"),
         "selection": sel_txt,
         "entity": p.get("entity"),
-        "odd": p.get("avg_odd") if p.get("avg_odd") is not None else p.get("odd"),
+        "tier": tier,
+        "odd": odd,
         "bookmakers": p.get("bookmakers"),
         "confidence": p.get("confidence"),
-        "maxima_confianza": bool(p.get("maxima_confianza")),
-        "hit_rate": hit,
-        "hits_games": f"{hits}/{games}" if hits is not None and games else None,
         "model_prob": p.get("model_prob"),
         "fair_prob_market": p.get("fair_prob"),
         "edge_pp": p.get("edge"),
-        "risk": p.get("risk"),
+        "hit_rate": hit,
+        "hits_games": f"{hits}/{games}" if hits is not None and games else None,
+        "flags": flags or [],
         "in_daily_card": in_card,
-        "reason": (reason or "")[:320],
+        "reason": (reason or "")[:240],
     }
 
 
@@ -305,66 +408,237 @@ def _odd(p: dict) -> Optional[float]:
         return None
 
 
-def _pick_quality(p: dict) -> float:
-    try:
-        return float(p.get("edge_pp") or 0) * float(p.get("confidence") or 0) + float(p.get("model_prob") or 0) * 0.01
-    except (TypeError, ValueError):
-        return 0.0
+def _opt_quality(p: dict) -> float:
+    return _f(p.get("edge_pp")) * _f(p.get("confidence")) + _f(p.get("model_prob")) * 0.05
 
 
-def build_combos(picks: list[dict], legs: int, lo: Optional[float], hi: Optional[float]) -> dict:
-    """2-3 leg combinadas from different matches. Returns per-selection and total-odds views."""
-    pool = [p for p in picks if _odd(p) and p.get("fixture_id") is not None]
-    pool.sort(key=_pick_quality, reverse=True)
-    pool = pool[:12]
+def _fixture_options(cands: list[dict], card: list[dict], limit: int = 3) -> list[dict]:
+    """Top options for ONE fixture: card picks first (official), then by tier and quality.
+    Negative-edge options are shown only when nothing better exists, and are flagged."""
+    opts: list[dict] = []
+    seen = set()
+
+    def key(p):
+        return (p.get("market_label"), p.get("selection"), p.get("line"), p.get("entity"))
+
+    for p in card:
+        tier = "Máxima" if p.get("maxima_confianza") else "Recomendado"
+        opts.append(_option(p, in_card=True, tier=tier, flags=[]))
+        seen.add(key(p))
+    rest = []
+    for c in cands:
+        if key(c) in seen:
+            continue
+        seen.add(key(c))
+        rest.append(_option(c))
+    rest.sort(key=lambda o: (TIER_RANK.get(o["tier"], 9), -_opt_quality(o)))
+    good = [o for o in rest if "edge_negativo" not in o["flags"]]
+    neg = [o for o in rest if "edge_negativo" in o["flags"]]
+    pool = good if (good or opts) else neg
+    # variety: at most 2 options from the same market family per match
+    out = list(opts)
+    fam: dict = {}
+    for o in out:
+        fam[o["market"]] = fam.get(o["market"], 0) + 1
+    for o in pool:
+        if len(out) >= limit:
+            break
+        if fam.get(o["market"], 0) >= 1 and len(pool) > limit:
+            continue
+        fam[o["market"]] = fam.get(o["market"], 0) + 1
+        out.append(o)
+    if len(out) < limit:
+        for o in pool:
+            if len(out) >= limit:
+                break
+            if o not in out:
+                out.append(o)
+    return out[:limit]
+
+
+def _leg(o: dict) -> dict:
+    return {
+        "match": o["match"], "pick": f"{o['market']} · {o['selection']}"
+        + (f" ({o['entity']})" if o.get("entity") and o["entity"] not in (o.get("match") or "") else ""),
+        "tier": o["tier"], "odd": round(_odd(o), 2), "bookmakers": o.get("bookmakers"),
+        "confidence": o.get("confidence"), "model_prob": o.get("model_prob"),
+        "hit_rate": o.get("hit_rate"), "kickoff": o.get("kickoff"), "flags": o.get("flags"),
+    }
+
+
+def _range_dist(v: float, lo: float, hi: float) -> float:
+    return 0.0 if lo <= v <= hi else min(abs(v - lo), abs(v - hi))
+
+
+def build_combos(options: list[dict], legs: int, lo: Optional[float], hi: Optional[float]) -> dict:
+    """Best 2-3 leg combinadas from different matches. Always returns something when two or more
+    matches have options: exact fits first, then the closest."""
+    pool = [o for o in options if _odd(o) and o.get("fixture_id") is not None]
+    pool.sort(key=lambda o: (TIER_RANK.get(o["tier"], 9), -_opt_quality(o)))
+    pool = pool[:14]
     combos = []
     for group in itertools.combinations(pool, legs):
         if len({g["fixture_id"] for g in group}) < legs:
             continue
-        total = 1.0
-        joint = 1.0
+        total, joint = 1.0, 1.0
         for g in group:
             total *= _odd(g)
-            try:
-                joint *= float(g.get("model_prob") or 0) / 100.0
-            except (TypeError, ValueError):
-                joint = 0.0
-        combos.append({
-            "legs": [
-                {"match": g["match"], "pick": f"{g['market']} · {g['selection']}"
-                 + (f" ({g['entity']})" if g.get("entity") and g.get("entity") not in g["match"] else ""),
-                 "odd": round(_odd(g), 2), "bookmakers": g.get("bookmakers"),
-                 "confidence": g.get("confidence"), "hit_rate": g.get("hit_rate"),
-                 "kickoff": g.get("kickoff")}
-                for g in group
-            ],
+            joint *= _f(g.get("model_prob")) / 100.0
+        worst = max(TIER_RANK.get(g["tier"], 9) for g in group)
+        c = {
+            "legs": [_leg(g) for g in group],
             "combined_odd": round(total, 2),
             "joint_model_prob_pct": round(joint * 100.0, 1),
-            "min_confidence": min(int(g.get("confidence") or 0) for g in group),
-            "_q": sum(_pick_quality(g) for g in group),
-        })
-    out: dict = {"legs": legs}
-    if lo is None or hi is None:
-        combos.sort(key=lambda c: (-c["_q"]))
-        out["best_combos"] = [{k: v for k, v in c.items() if k != "_q"} for c in combos[:3]]
+            "weakest_tier": next(k for k, v in TIER_RANK.items() if v == worst),
+            "_leg_dist": sum(_range_dist(_odd(g), lo, hi) for g in group) if lo is not None else 0.0,
+            "_tot_dist": _range_dist(total, lo, hi) if lo is not None else 0.0,
+            "_worst": worst, "_joint": joint,
+        }
+        risky = worst >= TIER_RANK["Media"] or joint < 0.45 or any("edge_negativo" in (g.get("flags") or []) for g in group)
+        c["riskier_than_card_pick"] = bool(risky)
+        combos.append(c)
+    out: dict = {"legs": legs, "matches_with_options": len({o["fixture_id"] for o in pool})}
+    if not combos:
+        out["message"] = "Hay opciones en un solo partido; una combinada necesita al menos %d partidos distintos." % legs
         return out
-    per_leg = [c for c in combos if all(lo <= l["odd"] <= hi for l in c["legs"])]
-    per_leg.sort(key=lambda c: -c["_q"])
-    by_total = [c for c in combos if lo <= c["combined_odd"] <= hi]
-    by_total.sort(key=lambda c: -c["_q"])
-    strip = lambda cs: [{k: v for k, v in c.items() if k != "_q"} for c in cs[:3]]
-    out["range"] = [lo, hi]
-    out["fixtures_with_picks"] = len({p["fixture_id"] for p in pool})
-    out["single_picks_in_range"] = [
-        {"match": p["match"], "pick": f"{p['market']} · {p['selection']}", "odd": round(_odd(p), 2),
-         "confidence": p.get("confidence"), "hit_rate": p.get("hit_rate")}
-        for p in pool if lo <= _odd(p) <= hi
-    ][:6]
-    out["combos_each_leg_in_range"] = strip(per_leg)
-    out["combos_total_odd_in_range"] = strip(by_total)
-    if not by_total and combos:
-        near = sorted(combos, key=lambda c: min(abs(c["combined_odd"] - lo), abs(c["combined_odd"] - hi)))
-        out["closest_by_total"] = strip(near)
+
+    def clean(cs, label, note):
+        res = []
+        for c in cs[:2]:
+            d = {k: v for k, v in c.items() if not k.startswith("_")}
+            d["fit"] = label
+            if note:
+                d["note"] = note
+            res.append(d)
+        return res
+
+    if lo is None:
+        combos.sort(key=lambda c: (c["_worst"], -c["_joint"]))
+        out["best"] = clean(combos, "sin rango pedido", None)
+        return out
+    out["requested_range"] = [lo, hi]
+    exact = [c for c in combos if c["_leg_dist"] == 0.0]
+    exact.sort(key=lambda c: (c["_worst"], -c["_joint"]))
+    near_leg = sorted(combos, key=lambda c: (round(c["_leg_dist"], 2), c["_worst"], -c["_joint"]))
+    by_total = sorted(combos, key=lambda c: (round(c["_tot_dist"], 2), c["_worst"], -c["_joint"]))
+    if exact:
+        out["by_selection_odds"] = clean(exact, "cada selección dentro del rango", "El total que paga es el producto de las cuotas.")
+    else:
+        out["by_selection_odds"] = clean(near_leg, "selecciones lo más cerca posible del rango", "Ninguna combinación tiene todas las selecciones dentro del rango exacto.")
+    tot_exact = [c for c in by_total if c["_tot_dist"] == 0.0]
+    out["by_total_odds"] = clean(
+        tot_exact or by_total,
+        "total dentro del rango" if tot_exact else "total más cercano al rango",
+        None if tot_exact else "Con cuotas reales de selecciones por encima de 1.25, el total de 2 partidos casi siempre supera 1.6.",
+    )
+    return out
+
+
+def _safe_leg_text(c: dict) -> str:
+    market = (c.get("market_label") or "").strip()
+    sel, line = c.get("selection"), c.get("line")
+    if sel in ("Over", "Under") and line is not None:
+        return f"{market}: {'Más de' if sel == 'Over' else 'Menos de'} {line}"
+    return f"{market}: {sel}" if market else str(sel)
+
+
+def _safe_leg(c: dict) -> dict:
+    hits, games = c.get("hits"), c.get("games")
+    return {
+        "match": c.get("match"),
+        "kickoff": c.get("kickoff"),
+        "fixture_id": c.get("fixture_id"),
+        "pick": _safe_leg_text(c) + (f" ({c.get('entity')})" if c.get("entity_side") in {"home", "away"} and c.get("market") not in {"double_chance", "dnb", "asian_handicap", "euro_handicap"} else ""),
+        "family": c.get("market"),
+        "odd": round(_f(c.get("avg_odd")), 2),
+        "bookmakers": c.get("bookmakers"),
+        "model_prob": round(_f(c.get("model_prob")), 1),
+        "hit_rate": c.get("hit_rate"),
+        "hits_games": f"{hits}/{games}" if hits is not None and games else None,
+        "fair_prob_market": c.get("fair_prob"),
+        "edge_pp": c.get("edge"),
+        "confidence": c.get("confidence"),
+        "refund_if_push": bool(c.get("push_refund")),
+        "flags": (["edge_negativo"] if _f(c.get("edge")) < 0 else []) + (["pocas_casas"] if int(_f(c.get("bookmakers"))) < 3 else []),
+    }
+
+
+def safe_fixture_legs(cands: list[dict], limit: int = 3) -> list[dict]:
+    """Best legs of ONE fixture: highest probability first, one per market family/entity, real odds only."""
+    ranked = sorted(
+        cands,
+        key=lambda c: (-(1 if _f(c.get("avg_odd")) >= 1.12 else 0), -_f(c.get("model_prob")), -_f(c.get("edge"))),
+    )
+    out, seen = [], set()
+    for c in ranked:
+        k = (c.get("market"), c.get("entity"))
+        if k in seen:
+            continue
+        seen.add(k)
+        out.append(_safe_leg(c))
+        if len(out) >= limit:
+            break
+    return out
+
+
+def build_safe_combos(legs_by_fixture: dict, target: tuple[float, float], sizes: list[int]) -> dict:
+    """Stack 2-4 safe legs (different matches) so the TOTAL lands in the target; most probable first."""
+    fixtures = [fid for fid, legs in legs_by_fixture.items() if legs]
+    tlo, thi = target
+    mid = (tlo + thi) / 2.0
+    combos = []
+    for k in sizes:
+        if k > len(fixtures):
+            continue
+        for subset in itertools.combinations(fixtures, k):
+            for group in itertools.product(*[legs_by_fixture[f] for f in subset]):
+                total, joint = 1.0, 1.0
+                for g in group:
+                    total *= g["odd"]
+                    joint *= g["model_prob"] / 100.0
+                combos.append((group, total, joint))
+    out: dict = {"target_total": [tlo, thi], "fixtures_with_safe_legs": len(fixtures)}
+    if not combos:
+        out["message"] = "No hay suficientes partidos con selecciones seguras con cuota real para armar una combinada."
+        return out
+
+    def pack(item, fit):
+        group, total, joint = item
+        notes = ["Seguro no es garantizado: la probabilidad conjunta baja con cada selección que se suma y asume partidos independientes."]
+        if any("edge_negativo" in g["flags"] for g in group):
+            notes.append("Alguna selección tiene edge negativo: las casas la ven más probable de lo que la ve HBA, así que es 'segura' pero con poco valor.")
+        if any("pocas_casas" in g["flags"] for g in group):
+            notes.append("Alguna cuota sale de menos de 3 casas; verifícala antes de apostar.")
+        if any(g["refund_if_push"] for g in group):
+            notes.append("En las selecciones con devolución, si hay empate o línea exacta se anula esa selección y la cuota total baja.")
+        return {
+            "fit": fit,
+            "legs": [{k2: v for k2, v in g.items() if k2 not in {"family", "fixture_id"}} for g in group],
+            "combined_odd": round(total, 2),
+            "joint_prob_pct": round(joint * 100.0, 1),
+            "weakest_leg_prob_pct": min(g["model_prob"] for g in group),
+            "market_implied_prob_pct": round(100.0 / total, 1),
+            "estimated_return_per_unit": round(joint * total, 2),
+            "notes": notes,
+        }
+
+    exact = [c for c in combos if tlo <= c[1] <= thi]
+    exact.sort(key=lambda c: (-c[2], len(c[0])))
+    if exact:
+        chosen, fit = exact, "total dentro del rango pedido"
+    else:
+        chosen = sorted(combos, key=lambda c: (round(abs(c[1] - mid), 2), -c[2]))
+        fit = "ninguna cae exacto en el rango; esta es la más cercana"
+    seen_keys, picked = set(), []
+    for c in chosen:
+        key = tuple(sorted(g["pick"] for g in c[0]))
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+        picked.append(pack(c, fit))
+        if len(picked) >= 2:
+            break
+    out["combinadas"] = picked
     return out
 
 
@@ -427,10 +701,19 @@ def _nba_part(dates: list[str], day_label: str) -> dict:
     }
 
 
+_CTX = threading.local()
+
+
+def set_user_text(text: Optional[str]) -> None:
+    """vip_chat stores the user's last message so the tool still sees it if the model omits `text`."""
+    _CTX.text = text or ""
+
+
 def _league_analysis(league: Optional[str] = None, day: Optional[str] = None, odds_range: Optional[str] = None,
                     legs: Optional[int] = None, text: Optional[str] = None) -> dict:
     """Tool entry point. `text` is the user's message verbatim (used as fallback for every field)."""
     now = datetime.now(BOGOTA)
+    text = text or getattr(_CTX, "text", "") or None
     blob = " ".join(x for x in (league, text) if x)
     leagues = resolve_leagues(blob)
     dates, day_label = resolve_days(day if day else text, now)
@@ -498,7 +781,7 @@ def _league_analysis(league: Optional[str] = None, day: Optional[str] = None, od
         return base
     base["found_upcoming"] = True
 
-    # ---- analysis: published card first, then cache, then compute under a call budget
+    # ---- analysis: published card, then caches, then fresh compute under a call budget
     if all_leagues:
         upcoming = sorted(upcoming, key=vp._fixture_priority)
     total_upcoming = len(upcoming)
@@ -509,19 +792,15 @@ def _league_analysis(league: Optional[str] = None, day: Optional[str] = None, od
     remaining = fm.quota_remaining()
     can_compute = remaining is None or remaining >= COMPUTE_MIN_REMAINING
     statuses: dict = {}
-    candidates: list[dict] = []
-    card_picks: list[dict] = []
+    relaxed_by_fx: dict = {}
+    safe_by_fx: dict = {}
     to_compute: list[dict] = []
     for fx in upcoming:
         fid = fx.get("fixture_id")
-        if fid is not None and int(fid) in frozen:
-            card_picks.extend(frozen[int(fid)])
-            statuses[fid] = "en_tarjeta_del_dia"
-            continue
         cached = _cached_fixture_picks(fx)
         if cached is not None:
-            candidates.extend(cached)
-            statuses[fid] = "analizado" if cached else "sin_picks_con_valor"
+            relaxed_by_fx[fid], safe_by_fx[fid] = cached
+            statuses[fid] = "analizado" if (cached[0] or cached[1]) else "sin_mercados_con_cuota_o_muestra"
         elif can_compute:
             to_compute.append(fx)
         else:
@@ -537,57 +816,75 @@ def _league_analysis(league: Optional[str] = None, day: Optional[str] = None, od
         for fut, fx in futures.items():
             fid = fx.get("fixture_id")
             try:
-                res = fut.result(timeout=max(0.1, deadline - time.time()))
+                rel, saf = fut.result(timeout=max(0.1, deadline - time.time()))
             except Exception:
                 statuses[fid] = "pendiente_analisis_en_curso"
                 continue
-            if res:
-                candidates.extend(res)
+            relaxed_by_fx[fid], safe_by_fx[fid] = rel, saf
+            if rel or saf:
                 statuses[fid] = "analizado"
             elif fm.skip_counter() > skips_before:
                 statuses[fid] = "incompleto_limite_de_consultas"
             else:
                 try:
-                    has_odds = bool(vp.get_fixture_odds(fid))
+                    has_odds = bool(vp.get_fixture_odds(fid)) or bool(vp.get_fixture_odds_extra(fid))
                 except Exception:
                     has_odds = False
-                statuses[fid] = "sin_picks_con_valor" if has_odds else "sin_cuotas_publicadas"
+                statuses[fid] = "sin_mercados_con_cuota_o_muestra" if has_odds else "sin_cuotas_publicadas"
 
         def _finish():
             pool.shutdown(wait=True)
             fm.end_call_cycle(cycle)
         threading.Thread(target=_finish, daemon=True).start()
 
-    ranked = vp._rank_top(candidates, limit=14) if candidates else []
-    vp._cap_cards_confidence(ranked)
-    vp._apply_maxima_confianza(ranked)
-    picks = [_compact_pick(p) for p in ranked] + [_compact_pick(p, in_card=True) for p in card_picks]
-    picks.sort(key=_pick_quality, reverse=True)
-
     per_match = []
+    all_options: list[dict] = []
+    legs_by_fx: dict = {}
+    per_fx_limit = 3 if len(upcoming) <= 4 else 2
     for fx in upcoming:
+        fid = fx.get("fixture_id")
         row = _fx_label(fx)
-        row["analysis"] = statuses.get(fx.get("fixture_id"), "no_analizado")
+        row["analysis"] = statuses.get(fid, "no_analizado")
+        card = frozen.get(int(fid), []) if fid is not None else []
+        opts = _fixture_options(relaxed_by_fx.get(fid) or [], card, limit=per_fx_limit)
+        row["options"] = opts
+        all_options.extend(opts)
+        legs_by_fx[fid] = safe_fixture_legs(safe_by_fx.get(fid) or [], limit=3)
+        row["safe_legs"] = legs_by_fx[fid][: (2 if len(upcoming) <= 4 else 1)]
         per_match.append(row)
     base["analysis_by_match"] = per_match
-    base["picks"] = picks[:10]
     if len(upcoming) < total_upcoming:
         base["note_partial"] = f"Se analizaron {len(upcoming)} de {total_upcoming} partidos por jugar (los más tempranos / de ligas principales)."
-
     if rng:
         base["requested_odds_range"] = list(rng)
-    base["combos"] = build_combos(picks, n_legs, rng[0] if rng else None, rng[1] if rng else None)
+
+    # Safe combinada: the requested range is read as the TOTAL odd; default target about 2.0.
+    explicit = max(2, min(int(legs), 4)) if legs else legs_specified(text or league)
+    sizes = [explicit] if explicit else [2, 3, 4]
+    target = rng if rng else (1.85, 2.25)
+    base["combinada_segura"] = build_safe_combos(legs_by_fx, target, sizes)
+    base["combinada_valor"] = build_combos(all_options, n_legs, rng[0] if rng else None, rng[1] if rng else None)
+    base["preferred_view"] = "combinada_segura" if (rng or SAFE_RE.search(_norm(blob))) else "options"
+    base["tiers_help"] = {
+        "Máxima": "cumple todas las reglas de Máxima confianza de HBA",
+        "Recomendado": "cumple los filtros de la tarjeta diaria",
+        "Media": "confianza 3 y edge no negativo, pero no cumple todos los filtros de la tarjeta",
+        "Opción con riesgo": "filtros relajados: edge bajo/negativo, pocas casas o muestra corta; riesgo mayor que un pick de la tarjeta",
+    }
     base["rules"] = (
-        "Los picks pasan los mismos filtros de la tarjeta diaria: cuota real promedio de 3+ casas, "
-        "cuota mínima 1.40, ventaja (edge) de al menos 4 puntos sobre la probabilidad de la casa y muestra suficiente. "
-        "La probabilidad conjunta de una combinada asume partidos independientes."
+        "Las opciones usan cuotas reales de casas. Fuera de la tarjeta diaria, el chat muestra también opciones con filtros "
+        "relajados, siempre etiquetadas. Una combinada multiplica cuotas y probabilidades (asume partidos independientes): "
+        "más selecciones = más riesgo, aunque cada una sea 'segura'. Nunca hay garantía de ganar."
     )
-    if not picks:
-        base["no_picks_reason"] = (
-            "Ningún mercado de estos partidos pasa los filtros de valor de HBA (o todavía no hay cuotas). "
-            "Es mejor no forzar una apuesta."
-        )
-    return base
+    if not any(r["options"] for r in per_match) and not any(legs_by_fx.values()):
+        base["no_picks_reason"] = "Ningún partido tiene mercados con cuota real y muestra suficiente todavía."
+    # Most important blocks first, so a long payload can never cut the combinadas off.
+    order = ["league", "day", "now", "timezone", "found_matches", "found_upcoming", "note", "note_partial",
+             "preferred_view", "requested_odds_range", "combinada_segura", "combinada_valor", "tiers_help", "rules",
+             "no_picks_reason", "analysis_by_match", "matches", "dates"]
+    ordered = {k: base[k] for k in order if k in base}
+    ordered.update({k: v for k, v in base.items() if k not in ordered})
+    return ordered
 
 
 def league_analysis(league: Optional[str] = None, day: Optional[str] = None, odds_range: Optional[str] = None,
