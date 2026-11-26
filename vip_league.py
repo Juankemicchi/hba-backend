@@ -109,12 +109,15 @@ def resolve_leagues(text: Optional[str]) -> list:
     for alias, lid in _ALIASES:
         pat = " " + alias + " "
         pos = t.find(pat)
-        if pos < 0 or lid in seen:
+        if pos < 0:
             continue
-        seen.add(lid)
-        found.append((pos, lid))
-        # mask the matched span so shorter aliases ("champions") do not re-match inside it
-        t = t[:pos] + " " * len(pat) + t[pos + len(pat):]
+        if lid not in seen:
+            seen.add(lid)
+            found.append((pos, lid))
+        # mask EVERY occurrence so shorter aliases ("la liga", "champions") never re-match inside it
+        while pos >= 0:
+            t = t[:pos] + " " * len(pat) + t[pos + len(pat):]
+            pos = t.find(pat)
     found.sort(key=lambda x: x[0])
     return [lid for _p, lid in found]
 
@@ -527,6 +530,7 @@ def _league_analysis(league: Optional[str] = None, day: Optional[str] = None, od
     if to_compute:
         cycle = f"chat-league-{int(time.time())}"
         fm.begin_call_cycle(cycle, cap=CHAT_CYCLE_CAP)
+        skips_before = fm.skip_counter()
         pool = ThreadPoolExecutor(max_workers=WORKERS)
         futures = {pool.submit(_compute_worker, fx): fx for fx in to_compute}
         deadline = time.time() + WAIT_SECONDS
@@ -540,6 +544,8 @@ def _league_analysis(league: Optional[str] = None, day: Optional[str] = None, od
             if res:
                 candidates.extend(res)
                 statuses[fid] = "analizado"
+            elif fm.skip_counter() > skips_before:
+                statuses[fid] = "incompleto_limite_de_consultas"
             else:
                 try:
                     has_odds = bool(vp.get_fixture_odds(fid))

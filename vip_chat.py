@@ -37,6 +37,7 @@ SYSTEM = (
     "conjunta asume partidos independientes; si ninguna combinación cae en el rango, dilo y ofrece la más cercana (closest_by_total) "
     "o las opciones por selección. Si hay una selección en 'combos_each_leg_in_range', preséntala como respuesta principal cuando el usuario dice 'una cuota 1,4-1,6 entre ambos partidos'. "
     "(4) si 'found_upcoming' es false, di claramente que no hay partidos por jugar y sugiere las próximas jornadas de 'next_matchdays'. "
+    "Si un partido está 'pendiente_analisis_en_curso' o 'incompleto_limite_de_consultas', dile que el análisis de ese partido sigue en proceso y que vuelva a preguntar en un minuto. "
     "Si un partido está 'sin_cuotas_publicadas' o 'sin_picks_con_valor', explica que HBA prefiere no forzar una apuesta ahí. "
     "Termina las respuestas con picks con: '+18. Apuesta bajo tu propia responsabilidad.'"
 )
