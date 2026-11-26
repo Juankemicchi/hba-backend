@@ -13,20 +13,56 @@ import football_module as fm
 import football_stats as fs
 import nba_module as nba
 from vip_picks import markets_from_analysis
+import vip_league
 
 MAX_MESSAGES = 12
 MAX_TOOL_ROUNDS = 3
 
 SYSTEM = (
-    "Eres el asistente VIP de HBA Sports Intelligence. Responde en español (Colombia). "
+    "Eres el asistente VIP de HBA Sports Intelligence. Responde en español (Colombia), claro y directo. "
     "Antes de afirmar estadísticas, usa las herramientas para obtener datos reales de HBA. "
     "Nunca inventes hit rates, promedios, alineaciones, cuotas ni resultados. "
     "Si una herramienta falla o no hay muestra suficiente, dilo con claridad. "
     "Cuando hables de un mercado, incluye hit rate, hits/juegos y la línea usada. "
-    "No des consejos de apuesta. No menciones proveedores, APIs ni fuentes."
+    "Nunca prometas ni garantices ganancias: ninguna apuesta es segura. Puedes proponer picks y combinadas "
+    "SOLO si salen de las herramientas de HBA, con su cuota real, nivel de confianza (x/5) y la razón estadística. "
+    "No menciones proveedores, APIs ni fuentes técnicas.\n"
+    "LIGAS Y COMBINADAS: si el usuario pide un análisis de una liga o competición (Liga MX, Liga BetPlay, Premier, LaLiga, "
+    "Serie A, Bundesliga, Ligue 1, Champions, Libertadores, Brasileirão, Saudi, MLS, NBA, etc.), los partidos de hoy o mañana, "
+    "una combinada o una cuota objetivo (por ejemplo '1,4-1,6' con coma decimal), llama SIEMPRE a league_analysis "
+    "(pasa el mensaje del usuario en 'text') ANTES de responder. Nunca digas que no hay datos de una liga sin haberla consultado. "
+    "Con la respuesta: (1) lista los partidos con hora de Colombia; (2) propone los picks que salieron, cada uno con cuota, "
+    "casas, confianza x/5, hit rate (aciertos/partidos) y la razón en una frase; (3) si pidió cuota o combinada, usa 'combos': "
+    "aclara si interpretaste el rango como cuota por selección o como cuota total, di cuánto paga la combinada y que la probabilidad "
+    "conjunta asume partidos independientes; si ninguna combinación cae en el rango, dilo y ofrece la más cercana (closest_by_total) "
+    "o las opciones por selección. Si hay una selección en 'combos_each_leg_in_range', preséntala como respuesta principal cuando el usuario dice 'una cuota 1,4-1,6 entre ambos partidos'. "
+    "(4) si 'found_upcoming' es false, di claramente que no hay partidos por jugar y sugiere las próximas jornadas de 'next_matchdays'. "
+    "Si un partido está 'sin_cuotas_publicadas' o 'sin_picks_con_valor', explica que HBA prefiere no forzar una apuesta ahí. "
+    "Termina las respuestas con picks con: '+18. Apuesta bajo tu propia responsabilidad.'"
 )
 
 TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "league_analysis",
+            "description": (
+                "Análisis a nivel de liga o competición: partidos de hoy/mañana/otro día, picks con cuota real y confianza, "
+                "y combinadas de 2-3 partidos dentro de un rango de cuotas. Úsala para 'análisis de la liga mx', 'premier league hoy', "
+                "'una combinada de cuota 1,4-1,6 con 2 partidos', etc. Si no se nombra liga, analiza todas las ligas que cubre HBA."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "league": {"type": "string", "description": "Liga o competición tal como la dijo el usuario (Liga MX, premier, champions, NBA...). Vacío si no nombró ninguna."},
+                    "day": {"type": "string", "description": "hoy, mañana, pasado mañana, un día de la semana, fin de semana o YYYY-MM-DD. Por defecto hoy."},
+                    "odds_range": {"type": "string", "description": "Rango de cuota pedido, tal cual: '1,4-1,6', '1.5 a 2'."},
+                    "legs": {"type": "integer", "description": "Partidos de la combinada (2 o 3)."},
+                    "text": {"type": "string", "description": "Mensaje original del usuario, completo."},
+                },
+            },
+        },
+    },
     {
         "type": "function",
         "function": {
@@ -161,6 +197,14 @@ def _run_tool(name: str, arguments: dict) -> Any:
     args = arguments or {}
     last_n = int(args.get("last_n") or args.get("last") or 10)
     last_n = max(5, min(last_n, 15))
+    if name == "league_analysis":
+        return vip_league.league_analysis(
+            league=args.get("league"),
+            day=args.get("day"),
+            odds_range=args.get("odds_range"),
+            legs=args.get("legs"),
+            text=args.get("text"),
+        )
     if name == "search_entities":
         query = args.get("query") or ""
         sport = (args.get("sport") or "all").lower()
@@ -247,8 +291,9 @@ def _safe_tool(name: str, arguments: dict) -> str:
     try:
         result = _run_tool(name, arguments)
         text = json.dumps(result, ensure_ascii=False, default=str)
-        if len(text) > 8000:
-            text = text[:8000] + "…"
+        limit = 14000 if name == "league_analysis" else 8000
+        if len(text) > limit:
+            text = text[:limit] + "…"
         return text
     except Exception as exc:
         return json.dumps({"error": str(exc)}, ensure_ascii=False)
@@ -285,7 +330,7 @@ def vip_chat(req: ChatRequest) -> dict:
                     tools=TOOLS,
                     tool_choice="auto",
                     temperature=0.3,
-                    max_tokens=600,
+                    max_tokens=1100,
                     extra_body={"reasoning_effort": "none"},
                 )
             except Exception:
@@ -295,7 +340,7 @@ def vip_chat(req: ChatRequest) -> dict:
                     tools=TOOLS,
                     tool_choice="auto",
                     temperature=0.3,
-                    max_tokens=600,
+                    max_tokens=1100,
                 )
             choice = resp.choices[0]
             msg = choice.message
