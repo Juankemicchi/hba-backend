@@ -181,6 +181,8 @@ def row_from_pick(date_str: str, pick: dict) -> dict:
             "model_prob": pick.get("model_prob"),
             "fair_prob": pick.get("fair_prob"),
             "risk": pick.get("risk"),
+            "pick_mas_seguro": bool(pick.get("pick_mas_seguro")),
+            "alt_line": bool(pick.get("alt_line")),
         },
     }
 
@@ -519,16 +521,34 @@ def set_result(pick_key_val: str, result: str, units, note, actual) -> bool:
     return False
 
 
-def fetch_rows(limit: int = 500, only_pending: bool = False) -> list[dict]:
+def fetch_rows(limit: int = 500, only_pending: bool = False, strict: bool = False) -> list[dict]:
+    """Read history. v14: through the secret-checked RPC vip_history_read (the table is no
+    longer readable by anon). Falls back to plain REST only if the RPC does not exist.
+    strict=True raises on a failed read so callers never mistake an error for 'no rows'."""
     url, headers, mode = _supabase_url_headers(write=False)
     if not url:
+        if strict:
+            raise RuntimeError("history store not configured")
         return []
+    secret = os.getenv("VIP_HISTORY_SECRET") or ""
+    if secret and mode in {"anon", "rpc"}:
+        res = _http("POST", f"{url}/rest/v1/rpc/vip_history_read", headers,
+                    {"p_secret": secret, "p_limit": int(limit), "p_only_pending": bool(only_pending)})
+        if res.get("ok") and isinstance(res.get("data"), list):
+            return res["data"]
+        if res.get("status") not in (404,):
+            if strict:
+                raise RuntimeError("history read failed")
+            print(f"HBA-HISTORY-READ rpc_failed status={res.get('status')}", flush=True)
+            return []
     params = "select=*&order=pick_date.desc,kickoff.desc,published_at.desc&limit=" + str(int(limit))
     if only_pending:
         params += "&result=eq.pendiente"
     res = _http("GET", f"{url}/rest/v1/vip_pick_history?{params}", headers)
     if res.get("ok") and isinstance(res.get("data"), list):
         return res["data"]
+    if strict:
+        raise RuntimeError("history read failed")
     return []
 
 
@@ -611,7 +631,7 @@ def publish_slate(data: dict) -> int:
     # changes (no additions, removals or re-pricing). A sport with nothing published
     # yet (e.g. NBA ready later than football) is added once, up to its cap.
     try:
-        existing = [r for r in fetch_rows(limit=500) if str(r.get("pick_date") or "")[:10] == str(date_str)[:10]]
+        existing = [r for r in fetch_rows(limit=500, strict=True) if str(r.get("pick_date") or "")[:10] == str(date_str)[:10]]
     except Exception:
         return 0
     published_sports = {(r.get("sport") or "").lower() for r in existing}

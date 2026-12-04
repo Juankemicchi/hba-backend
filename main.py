@@ -47,6 +47,9 @@ from app_notifications import app_notifications_state
 from vip_slip import SlipRequest, analyze_slip
 from vip_chat import ChatRequest, vip_chat
 from pydantic import BaseModel
+from fastapi.responses import JSONResponse
+import security as sec
+import api_usage
 from typing import Optional, Union, Any, List
 import os
 import time
@@ -59,12 +62,37 @@ from openai import OpenAI
 app = FastAPI(title="HBA Backend", default_response_class=ORJSONResponse) if ORJSONResponse else FastAPI(title="HBA Backend")
 
 app.add_middleware(GZipMiddleware, minimum_size=400)
+
+
+@app.middleware("http")
+async def _security_layer(request, call_next):
+    """v14: per-IP rate limits + security headers. Runs inside CORS so 429s keep CORS headers."""
+    path = request.url.path or ""
+    if request.method != "OPTIONS":
+        bucket = sec.path_bucket(path)
+        if bucket:
+            name, window, limit = bucket
+            if not sec.hit(name, sec.client_ip(request), window, limit):
+                resp = JSONResponse({"detail": "Demasiadas solicitudes. Espera un momento e inténtalo de nuevo."},
+                                    status_code=429, headers={"Retry-After": str(window)})
+                for k, v in sec.SECURITY_HEADERS.items():
+                    resp.headers.setdefault(k, v)
+                return resp
+    response = await call_next(request)
+    for k, v in sec.SECURITY_HEADERS.items():
+        if k == "Cache-Control" and "cache-control" in response.headers:
+            continue
+        response.headers.setdefault(k, v)
+    return response
+
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origin_regex=sec.ALLOWED_ORIGIN_REGEX,
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type", "X-VIP-Token", "X-Admin-Token"],
+    max_age=600,
 )
 
 
@@ -239,7 +267,7 @@ Genera un análisis de 4 a 6 líneas que incluya promedio vs línea, consistenci
         )
         return response.choices[0].message.content.strip()
     except Exception as e:
-        return f"Error al generar análisis: {str(e)}"
+        return "Error al generar análisis: " + sec.safe_error(e)
 
 def _fmt_matches(matches, limit=6):
     lines = []
@@ -306,7 +334,7 @@ Genera un análisis de 4 a 6 líneas sobre el momento del equipo, consistencia, 
         )
         return response.choices[0].message.content.strip()
     except Exception as e:
-        return f"Error al generar análisis: {str(e)}"
+        return "Error al generar análisis: " + sec.safe_error(e)
 
 def generate_football_h2h_analysis(h2h: dict, team1: str, team2: str):
     ctx1 = h2h.get("team1") or {}
@@ -345,7 +373,7 @@ Genera un análisis de 4 a 6 líneas que compare momento de ambos equipos, el hi
         )
         return response.choices[0].message.content.strip()
     except Exception as e:
-        return f"Error al generar análisis: {str(e)}"
+        return "Error al generar análisis: " + sec.safe_error(e)
 
 @app.post("/analyze")
 def analyze(request: PropRequest):
@@ -385,7 +413,7 @@ def analyze(request: PropRequest):
             "ai_analysis": ai_analysis
         }
     except Exception as e:
-        raise HTTPException(status_code=400, detail=str(e))
+        raise HTTPException(status_code=400, detail=sec.safe_error(e))
 
 @app.post("/football/team")
 def analyze_football_team(request: FootballTeamRequest):
@@ -398,7 +426,7 @@ def analyze_football_team(request: FootballTeamRequest):
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=400, detail=str(e))
+        raise HTTPException(status_code=400, detail=sec.safe_error(e))
 
 @app.post("/football/h2h")
 def football_h2h(request: FootballH2HRequest):
@@ -418,35 +446,35 @@ def football_h2h(request: FootballH2HRequest):
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=400, detail=str(e))
+        raise HTTPException(status_code=400, detail=sec.safe_error(e))
 
 @app.get("/api/football/leagues")
 def football_leagues(country: str = None, search: str = None):
     try:
         return get_leagues(country=country, search=search)
     except Exception as e:
-        raise HTTPException(status_code=400, detail=str(e))
+        raise HTTPException(status_code=400, detail=sec.safe_error(e))
 
 @app.get("/api/football/teams")
 def football_teams(league: int = DEFAULT_LEAGUE, season: int = None):
     try:
         return get_teams(league, season)
     except Exception as e:
-        raise HTTPException(status_code=400, detail=str(e))
+        raise HTTPException(status_code=400, detail=sec.safe_error(e))
 
 @app.get("/api/football/standings")
 def football_standings(league: int = DEFAULT_LEAGUE, season: int = None):
     try:
         return get_standings(league, season)
     except Exception as e:
-        raise HTTPException(status_code=400, detail=str(e))
+        raise HTTPException(status_code=400, detail=sec.safe_error(e))
 
 @app.get("/api/football/players")
 def football_players(team: int, season: int = None, page: int = 1, league: int = None):
     try:
         return get_players(team, season, page, league)
     except Exception as e:
-        raise HTTPException(status_code=400, detail=str(e))
+        raise HTTPException(status_code=400, detail=sec.safe_error(e))
 
 @app.get("/api/football/squad")
 def football_squad(team: int):
@@ -458,7 +486,7 @@ def football_squad(team: int):
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=400, detail=str(e))
+        raise HTTPException(status_code=400, detail=sec.safe_error(e))
 
 
 def _fmt_market(m):
@@ -532,7 +560,7 @@ Sé directo. Menciona consistencia, riesgo y si el promedio sostiene la línea. 
         )
         return response.choices[0].message.content.strip()
     except Exception as e:
-        return f"Error al generar análisis: {str(e)}"
+        return "Error al generar análisis: " + sec.safe_error(e)
 
 
 INSIGHT_TTL = 6 * 60 * 60
@@ -698,7 +726,7 @@ Sé directo. Menciona consistencia, riesgo y si los datos sostienen esta línea.
         )
         return (response.choices[0].message.content or "").strip()
     except Exception as e:
-        return f"Error al generar análisis: {str(e)}"
+        return "Error al generar análisis: " + sec.safe_error(e)
 
 
 @app.get("/api/football/search")
@@ -707,7 +735,7 @@ def football_search(q: str = "", query: str = ""):
         term = (q or query or "").strip()
         return search_entities(term)
     except Exception as e:
-        raise HTTPException(status_code=400, detail=str(e))
+        raise HTTPException(status_code=400, detail=sec.safe_error(e))
 
 
 @app.post("/api/football/analyze/team")
@@ -738,7 +766,7 @@ def football_analyze_team(request: TeamPropsRequest):
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=400, detail=str(e))
+        raise HTTPException(status_code=400, detail=sec.safe_error(e))
 
 
 @app.post("/api/football/analyze/player")
@@ -770,7 +798,7 @@ def football_analyze_player(request: PlayerPropsRequest):
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=400, detail=str(e))
+        raise HTTPException(status_code=400, detail=sec.safe_error(e))
 
 class NbaPlayerPropsRequest(BaseModel):
     player: Optional[str] = None
@@ -786,7 +814,7 @@ def nba_search(q: str = "", query: str = ""):
     try:
         return search_nba((q or query or "").strip())
     except Exception as e:
-        raise HTTPException(status_code=400, detail=str(e))
+        raise HTTPException(status_code=400, detail=sec.safe_error(e))
 
 
 @app.get("/api/nba/teams")
@@ -794,7 +822,7 @@ def nba_teams():
     try:
         return {"teams": list_nba_teams()}
     except Exception as e:
-        raise HTTPException(status_code=400, detail=str(e))
+        raise HTTPException(status_code=400, detail=sec.safe_error(e))
 
 
 @app.get("/api/nba/roster")
@@ -810,7 +838,7 @@ def nba_roster(team_id: str = "", team: str = ""):
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=400, detail=str(e))
+        raise HTTPException(status_code=400, detail=sec.safe_error(e))
 
 
 @app.post("/api/nba/analyze/player")
@@ -834,7 +862,7 @@ def nba_analyze_player(request: NbaPlayerPropsRequest):
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=400, detail=str(e))
+        raise HTTPException(status_code=400, detail=sec.safe_error(e))
 
 @app.post("/api/insight")
 def market_insight(request: InsightRequest):
@@ -911,7 +939,7 @@ def vip_picks(sport: str = "all", league: Optional[int] = None, _user=Depends(re
     try:
         return get_daily_picks(sport=sport, league_id=league)
     except Exception as e:
-        raise HTTPException(status_code=400, detail=str(e))
+        raise HTTPException(status_code=400, detail=sec.safe_error(e))
 
 
 @app.get("/api/vip/history")
@@ -919,15 +947,32 @@ def vip_pick_history(_user=Depends(require_vip)):
     try:
         return list_history()
     except Exception as e:
-        raise HTTPException(status_code=400, detail=str(e))
+        raise HTTPException(status_code=400, detail=sec.safe_error(e))
 
 
 @app.post("/api/vip/slip")
 def vip_analyze_slip(request: SlipRequest, _user=Depends(require_vip)):
+    if request.image_base64 and len(request.image_base64) > 6_000_000:
+        raise HTTPException(status_code=413, detail="La imagen es muy pesada.")
+    if request.text and len(request.text) > 4000:
+        request.text = request.text[:4000]
+    if api_usage.count(str(_user.subject or "vip"), "slip_analyses") > api_usage.CHAT_LIMITS["slip_analyses_hard"]:
+        raise HTTPException(status_code=429, detail="Llegaste al límite diario de análisis de apuestas.")
     try:
         return analyze_slip(request)
     except Exception as e:
-        raise HTTPException(status_code=400, detail=str(e))
+        raise HTTPException(status_code=400, detail=sec.safe_error(e))
+
+
+@app.get("/api/admin/usage")
+def admin_usage(_admin=Depends(require_admin)):
+    """v14: API usage policy + live API-Football counters (no secrets)."""
+    out = api_usage.policy_snapshot()
+    try:
+        out["api_football_live"] = quota_guard_snapshot()
+    except Exception:
+        out["api_football_live"] = None
+    return out
 
 
 @app.get("/api/admin/league-debug")
@@ -938,15 +983,15 @@ def admin_league_debug(text: str = "", league: Optional[str] = None, day: Option
         import vip_league
         return vip_league.league_analysis(league=league, day=day, odds_range=odds_range, legs=legs, text=text or None)
     except Exception as e:
-        raise HTTPException(status_code=400, detail=str(e))
+        raise HTTPException(status_code=400, detail=sec.safe_error(e))
 
 
 @app.post("/api/vip/chat")
 def vip_chat_route(request: ChatRequest, _user=Depends(require_vip)):
     try:
-        return vip_chat(request)
+        return vip_chat(request, user_key=str(_user.subject or _user.email or "vip"))
     except Exception as e:
-        raise HTTPException(status_code=400, detail=str(e))
+        raise HTTPException(status_code=400, detail=sec.safe_error(e))
 
 
 @app.post("/api/admin/vip")
