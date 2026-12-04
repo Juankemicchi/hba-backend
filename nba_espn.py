@@ -95,6 +95,11 @@ def _get(url: str, params=None, ttl: int = 600, force: bool = False):
         return item[1]
     try:
         r = requests.get(url, params=params, headers=UA, timeout=8)
+        if r.status_code == 404:
+            # e.g. no props posted yet for that game: remember the miss for this TTL
+            with _lock:
+                _cache[key] = (now, {})
+            return {}
         if r.status_code != 200:
             raise ValueError(f"http {r.status_code}")
         data = r.json()
