@@ -60,6 +60,29 @@ FOOTBALL_COMPETITIONS = [
 ]
 ALL_LEAGUE_IDS = [c["id"] for c in FOOTBALL_COMPETITIONS]
 
+# v18: league country (Spanish) by API-Football league id, so "Pro League" is never ambiguous
+# (UAE Pro League vs Saudi Pro League). Static: zero API calls. Intl competitions have none.
+LEAGUE_COUNTRY_ES = {
+    39: "Inglaterra", 40: "Inglaterra", 41: "Inglaterra", 42: "Inglaterra",
+    140: "España", 141: "España", 135: "Italia", 136: "Italia",
+    78: "Alemania", 79: "Alemania", 61: "Francia", 62: "Francia",
+    239: "Colombia", 128: "Argentina", 71: "Brasil", 72: "Brasil",
+    253: "EE. UU.", 262: "México", 88: "Países Bajos", 94: "Portugal",
+    144: "Bélgica", 203: "Turquía", 307: "Arabia Saudita", 98: "Japón",
+    292: "Corea del Sur", 179: "Escocia", 207: "Suiza", 218: "Austria",
+    119: "Dinamarca", 197: "Grecia", 106: "Polonia", 345: "Rep. Checa",
+    265: "Chile", 242: "Ecuador", 281: "Perú", 268: "Uruguay",
+    188: "Australia", 305: "Catar", 301: "Emiratos", 233: "Egipto",
+}
+
+
+def league_country(league_id) -> Optional[str]:
+    try:
+        return LEAGUE_COUNTRY_ES.get(int(league_id))
+    except (TypeError, ValueError):
+        return None
+
+
 # Extra odds-rich leagues scanned for the main card only (not shown as filters).
 EXTRA_SCAN_IDS = [3, 848, 88, 94, 40, 144, 203, 307, 98, 292, 11]
 # v14: more domestic leagues with full match statistics (corners/cards/shots) so quiet days
@@ -3163,6 +3186,7 @@ def _slate_from_history(sport: str, league_id: Optional[int]) -> Optional[dict]:
             "kickoff": r.get("kickoff"),
             "league": r.get("league"),
             "league_id": r.get("league_id"),
+            "league_country": league_country(r.get("league_id")),
             "fixture_id": r.get("fixture_id"),
             "reason": raw.get("reason"),
             "hit_rate": raw.get("hit_rate"),
@@ -3191,6 +3215,7 @@ def _slate_from_history(sport: str, league_id: Optional[int]) -> Optional[dict]:
                 "away": parts[1] if len(parts) > 1 else "",
                 "kickoff": r.get("kickoff"),
                 "league": r.get("league"),
+                "league_country": league_country(r.get("league_id")),
             })
     return {
         "date": _today(),
