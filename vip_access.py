@@ -29,7 +29,10 @@ from dataclasses import dataclass
 from typing import Optional
 
 import requests
-from fastapi import Header, HTTPException
+from fastapi import Header, HTTPException, Request
+import hashlib
+
+from security import auth_locked, client_ip, note_auth_failure
 
 try:
     import jwt as pyjwt
@@ -155,28 +158,52 @@ def verify_supabase_token(token: str) -> Optional[VipUser]:
     return VipUser(source="supabase", subject=str(uid), email=email, is_vip=bool(flag))
 
 
+def _locked_out(request: Optional[Request]) -> str:
+    ip = client_ip(request) if request is not None else "unknown"
+    if auth_locked(ip):
+        raise HTTPException(status_code=429, detail="Demasiados intentos. Espera unos minutos e inténtalo de nuevo.")
+    return ip
+
+
 def require_vip(
+    request: Request,
     x_vip_token: Optional[str] = Header(None, alias="X-VIP-Token"),
     authorization: Optional[str] = Header(None),
 ) -> VipUser:
     token = extract_token(x_vip_token, authorization)
     if not token:
         raise HTTPException(status_code=401, detail="Se requiere acceso VIP")
-    if token in _access_codes():
-        return VipUser(source="code", subject="code", is_vip=True)
+    ip = client_ip(request) if request is not None else "unknown"
+    if auth_locked(ip):
+        # Locked IPs (many failed codes) may still sign in with a valid Supabase session,
+        # so a shared mobile IP does not lock out real users; access codes are refused.
+        user = verify_supabase_token(token) if token.count(".") == 2 and (supabase_frontend_configured() or supabase_jwt_configured()) else None
+        if user and user.is_vip:
+            return user
+        raise HTTPException(status_code=429, detail="Demasiados intentos. Espera unos minutos e inténtalo de nuevo.")
+    if len(token) > 4096:
+        note_auth_failure(ip, "vip")
+        raise HTTPException(status_code=401, detail="Token VIP inválido")
+    for code in _access_codes():
+        if hmac.compare_digest(token.encode(), str(code).encode()):
+            sub = "code:" + hashlib.sha256(token.encode()).hexdigest()[:10]
+            return VipUser(source="code", subject=sub, is_vip=True)
     if supabase_frontend_configured() or supabase_jwt_configured():
         user = verify_supabase_token(token)
         if user and user.is_vip:
             return user
         if user and not user.is_vip:
             raise HTTPException(status_code=403, detail="Tu cuenta aún no tiene acceso VIP")
+    note_auth_failure(ip, "vip")
     raise HTTPException(status_code=401, detail="Token VIP inválido")
 
 
-def require_admin(x_admin_token: Optional[str] = Header(None, alias="X-Admin-Token")) -> bool:
+def require_admin(request: Request, x_admin_token: Optional[str] = Header(None, alias="X-Admin-Token")) -> bool:
     expected = os.getenv("ADMIN_TOKEN") or ""
     provided = (x_admin_token or "").strip()
-    if not expected or not provided or not hmac.compare_digest(provided, expected):
+    ip = _locked_out(request)
+    if not expected or not provided or not hmac.compare_digest(provided.encode(), expected.encode()):
+        note_auth_failure(ip, "admin")
         raise HTTPException(status_code=401, detail="Admin no autorizado")
     return True
 
@@ -205,7 +232,7 @@ def set_user_vip(email: Optional[str] = None, user_id: Optional[str] = None, is_
             if rows:
                 target_id = rows[0].get("id")
         except Exception as exc:
-            raise HTTPException(status_code=502, detail=f"No se pudo buscar el perfil: {exc}")
+            raise HTTPException(status_code=502, detail="No se pudo buscar el perfil")
     if not target_id:
         raise HTTPException(status_code=404, detail="Usuario no encontrado en profiles")
     try:
@@ -216,8 +243,8 @@ def set_user_vip(email: Optional[str] = None, user_id: Optional[str] = None, is_
             headers=headers,
             timeout=10,
         )
-    except Exception as exc:
-        raise HTTPException(status_code=502, detail=str(exc))
+    except Exception:
+        raise HTTPException(status_code=502, detail="No se pudo actualizar el perfil")
     if resp.status_code >= 400:
         raise HTTPException(status_code=502, detail="No se pudo actualizar is_vip")
     rows = resp.json() if resp.content else [{"id": target_id, "is_vip": is_vip}]
