@@ -715,7 +715,8 @@ def _nba_row_and_latest(pick: dict):
         name = " ".join(name)
     player_id = pick.get("entity_id")
     try:
-        df, full_name, _profile = nba.get_player_games(name, last_n=NBA_GAMELOG_N, player_id=player_id, fresh=True)
+        with nba.background():
+            df, full_name, _profile = nba.get_player_games(name, last_n=NBA_GAMELOG_N, player_id=player_id, fresh=True)
     except Exception:
         return None, None
     if df is None or getattr(df, "empty", True):

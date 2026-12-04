@@ -86,23 +86,26 @@ def _read_file_cache():
     return {}
 
 
+STALE_KEEP = 24 * 60 * 60  # expired entries stay usable as a fallback when the source fails
+
+
 def _write_file_cache(store):
     try:
         now = time.time()
-        store = {k: v for k, v in store.items() if now - v.get("ts", 0) < v.get("ttl", CACHE_TTL_STABLE)}
+        store = {k: v for k, v in store.items() if now - v.get("ts", 0) < max(v.get("ttl", CACHE_TTL_STABLE), STALE_KEEP)}
         CACHE_FILE.write_text(json.dumps(store))
     except Exception:
         pass
 
 
-def _cache_get(key):
+def _cache_get(key, allow_stale=False):
     now = time.time()
     item = _memory_cache.get(key)
-    if item and now - item.get("ts", 0) < item.get("ttl", 0):
+    if item and (allow_stale or now - item.get("ts", 0) < item.get("ttl", 0)):
         return item.get("data")
     store = _read_file_cache()
     item = store.get(key)
-    if item and now - item.get("ts", 0) < item.get("ttl", 0):
+    if item and (allow_stale or now - item.get("ts", 0) < item.get("ttl", 0)):
         _memory_cache[key] = item
         return item.get("data")
     return None
@@ -116,24 +119,106 @@ def _cache_set(key, data, ttl):
     _write_file_cache(store)
 
 
+class UpstreamError(Exception):
+    """The NBA stats source (BigBalls) is unavailable: rate limit, outage or timeout."""
+
+    def __init__(self, reason: str, status: int = 0):
+        super().__init__(reason)
+        self.reason = reason
+        self.status = status
+
+
+UPSTREAM_MSG = "No se pudo conectar con la fuente de datos, intenta de nuevo en unos minutos."
+
+# v19b: BigBalls' free plan is ~1,000 requests/day. Count our calls, keep a share for people
+# (background slate/grading may use at most BG_DAILY_CAP) and, after a 429, stop calling for
+# a while and serve cached/ESPN data instead of failing every request.
+BG_DAILY_CAP = int(os.getenv("NBA_BG_DAILY_CAP", "450"))
+_budget = {"day": None, "n": 0, "bg": 0, "blocked_until": 0.0, "last_429": None}
+_mode = __import__("threading").local()
+
+
+def set_mode(name: str):
+    _mode.value = name or "user"
+
+
+def get_mode() -> str:
+    return getattr(_mode, "value", None) or "user"
+
+
+class background:  # context manager: calls made inside count against the background share
+    def __enter__(self):
+        self._prev = get_mode()
+        set_mode("background")
+
+    def __exit__(self, *exc):
+        set_mode(self._prev)
+
+
+def usage_snapshot() -> dict:
+    return {"day": _budget["day"], "calls": _budget["n"], "background_calls": _budget["bg"],
+            "bg_cap": BG_DAILY_CAP, "blocked_for_s": max(0, int(_budget["blocked_until"] - time.time())),
+            "last_429": _budget["last_429"]}
+
+
+def _count_call():
+    day = time.strftime("%Y-%m-%d", time.gmtime())
+    if _budget["day"] != day:
+        _budget.update({"day": day, "n": 0, "bg": 0})
+    _budget["n"] += 1
+    if get_mode() == "background":
+        _budget["bg"] += 1
+    if _budget["n"] % 50 == 0:
+        print(f"HBA-NBA-USAGE calls_today={_budget['n']} background={_budget['bg']}", flush=True)
+
+
 def api_get(path: str, params=None, ttl: int = CACHE_TTL_STABLE, force: bool = False):
     key_val = os.getenv("BIGBALLS_API_KEY", API_KEY)
     if not key_val:
-        raise ValueError("Faltan credenciales de datos en este entorno.")
+        raise UpstreamError("sin credenciales de la fuente NBA")
     clean = {k: v for k, v in (params or {}).items() if v is not None and v != ""}
     key = _cache_key(path, clean)
     cached = None if force else _cache_get(key)
     if cached is not None:
         return cached
-    response = requests.get(
-        f"{BASE_URL}{path}",
-        headers={"Authorization": f"Bearer {key_val}"},
-        params=clean,
-        timeout=20,
-    )
+
+    def fail(reason, status=0):
+        stale = _cache_get(key, allow_stale=True)
+        if stale is not None:
+            print(f"HBA-NBA stale-served path={path} reason={reason}", flush=True)
+            return stale
+        raise UpstreamError(reason, status)
+
+    if time.time() < _budget["blocked_until"]:
+        return fail("rate-limit cooldown", 429)
+    if get_mode() == "background" and _budget["bg"] >= BG_DAILY_CAP:
+        return fail("background budget used", 429)
+    _count_call()
+    try:
+        response = requests.get(
+            f"{BASE_URL}{path}",
+            headers={"Authorization": f"Bearer {key_val}"},
+            params=clean,
+            timeout=20,
+        )
+    except requests.RequestException as exc:
+        print(f"HBA-NBA upstream-exception path={path} {type(exc).__name__}: {str(exc)[:200]}", flush=True)
+        return fail(f"{type(exc).__name__}")
     if response.status_code == 429:
-        raise ValueError("Se alcanzó el límite de consultas de la API NBA. Intenta más tarde.")
+        hdr = {k: v for k, v in response.headers.items() if k.lower().startswith(("retry-after", "x-ratelimit", "ratelimit"))}
+        wait = 600
+        try:
+            wait = min(max(int(float(response.headers.get("Retry-After", wait))), 60), 3600)
+        except (TypeError, ValueError):
+            pass
+        _budget["blocked_until"] = time.time() + wait
+        _budget["last_429"] = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime())
+        print(f"HBA-NBA 429 path={path} calls_today={_budget['n']} bg={_budget['bg']} headers={hdr} body={response.text[:200]!r} cooldown={wait}s", flush=True)
+        return fail("rate limit", 429)
     if response.status_code != 200:
+        print(f"HBA-NBA upstream-status path={path} status={response.status_code} body={response.text[:200]!r}", flush=True)
+        if response.status_code in (401, 403) or response.status_code >= 500:
+            return fail(f"http {response.status_code}", response.status_code)
         raise ValueError(f"Error en la API NBA: {response.status_code}")
     data = response.json()
     _cache_set(key, data, ttl)
@@ -313,10 +398,31 @@ def search_teams(query: str, limit: int = 8):
 
 
 def search_nba(query: str, limit: int = 8):
-    return {"teams": search_teams(query, limit), "players": search_players(query, limit)}
+    try:
+        return {"teams": search_teams(query, limit), "players": search_players(query, limit)}
+    except UpstreamError as exc:
+        found = nba_espn.search(query, limit) if nba_espn else {"teams": [], "players": []}
+        if found.get("teams") or found.get("players"):
+            print(f"HBA-NBA fallback=espn search q={query!r} reason={exc.reason}", flush=True)
+            return found
+        # nothing from ESPN either: if ESPN is reachable this is a real "no results"
+        if nba_espn and nba_espn.list_teams():
+            return found
+        raise
 
 
 def list_nba_teams():
+    try:
+        return _list_nba_teams_bb()
+    except UpstreamError as exc:
+        teams = nba_espn.list_teams() if nba_espn else []
+        if not teams:
+            raise
+        print(f"HBA-NBA fallback=espn teams reason={exc.reason}", flush=True)
+        return teams
+
+
+def _list_nba_teams_bb():
     rows = []
     offset = 0
     while offset < 400:
@@ -345,6 +451,29 @@ def list_nba_teams():
 def get_nba_roster(team_id: str):
     if not team_id:
         return {"team": None, "players": []}
+    if str(team_id).startswith("espn:") and nba_espn:
+        return nba_espn.roster(str(team_id))
+    try:
+        return _get_nba_roster_bb(team_id)
+    except UpstreamError as exc:
+        if get_mode() == "background":
+            raise
+        name = None
+        try:
+            for item in list_nba_teams():
+                if str(item.get("id")) == str(team_id):
+                    name = item.get("name")
+                    break
+        except Exception:
+            name = None
+        data = nba_espn.roster(name) if (nba_espn and name) else {"players": []}
+        if not data.get("players"):
+            raise
+        print(f"HBA-NBA fallback=espn roster team={name} reason={exc.reason}", flush=True)
+        return data
+
+
+def _get_nba_roster_bb(team_id: str):
     team = None
     for item in list_nba_teams():
         if str(item.get("id")) == str(team_id):
@@ -404,7 +533,8 @@ def _fetch_player(player_id: str):
 
 
 def _merge_recent(rows, full_name, force=False, team_name=None):
-    """v19: BigBalls can lag a few days. Add any newer game from ESPN's public log.
+    """v19: BigBalls can lag a few days. Add any newer game from ESPN's public log, and fill
+    the home/away flag of BigBalls games from the same log (BigBalls rows carry none).
 
     BigBalls rows win on the same date (they match the official box scores)."""
     if nba_espn is None or not full_name:
@@ -416,6 +546,11 @@ def _merge_recent(rows, full_name, force=False, team_name=None):
         extra = []
     if not extra:
         return rows
+    home_by_date = {g["date"]: g.get("is_home") for g in extra if g.get("date")}
+    for r in rows:
+        d = str(r.get("date") or r.get("GAME_DATE") or "")[:10]
+        if r.get("is_home") is None and home_by_date.get(d) is not None:
+            r["is_home"] = home_by_date[d]
     have = {str(r.get("date") or r.get("GAME_DATE") or "")[:10] for r in rows}
     newest = max(have) if have else ""
     added = [_map_game(g) for g in extra if g.get("date") and g["date"] not in have and g["date"] > newest]
@@ -424,7 +559,55 @@ def _merge_recent(rows, full_name, force=False, team_name=None):
     return rows + added
 
 
+def _finish_games(rows, last_n):
+    if not rows:
+        return pd.DataFrame()
+    for row in rows:
+        row["opp_abbr"] = (nba_espn.team_abbr(row.get("opponent")) if nba_espn else None) or row.get("abbr")
+    df = pd.DataFrame(rows)
+    df["GAME_DATE"] = pd.to_datetime(df["GAME_DATE"], errors="coerce")
+    df = df.sort_values("GAME_DATE", ascending=False)
+    return df.head(int(last_n))
+
+
+def _espn_player_games(espn_id, last_n, name=None, force=False):
+    """Whole player card from ESPN (used when BigBalls is unavailable or the id is ESPN's)."""
+    aid = str(espn_id).split(":", 1)[-1]
+    if not aid.isdigit():
+        aid = nba_espn.find_athlete_id(name or "") if (nba_espn and name) else None
+    if not aid:
+        raise UpstreamError("jugador no encontrado en la fuente alterna")
+    profile = nba_espn.athlete_profile(aid) or {"id": f"espn:{aid}", "name": name}
+    games = nba_espn.recent_games(aid, force=force)
+    rows = [_map_game(g) for g in games]
+    for row in rows:
+        row["source"] = "espn"
+    return _finish_games(rows, last_n), profile.get("name") or name, profile
+
+
 def get_player_games(player_name: str, last_n: int = 15, player_id: str = None, fresh: bool = False, force: bool = False):
+    if player_id and str(player_id).startswith("espn:"):
+        if nba_espn is None:
+            raise UpstreamError("fuente alterna no disponible")
+        return _espn_player_games(player_id, last_n, player_name, force=force)
+    try:
+        return _bb_player_games(player_name, last_n, player_id, fresh, force)
+    except UpstreamError as exc:
+        # v19b: BigBalls down/limited -> same card from ESPN instead of an error.
+        if nba_espn is None or not (player_name or player_id) or get_mode() == "background":
+            raise
+        name = player_name
+        if not name:
+            raise
+        try:
+            out = _espn_player_games(None, last_n, name, force=force)
+        except UpstreamError:
+            raise exc
+        print(f"HBA-NBA fallback=espn player={name!r} reason={exc.reason}", flush=True)
+        return out
+
+
+def _bb_player_games(player_name, last_n, player_id, fresh, force):
     profile = None
     full_name = player_name
     if player_id:
@@ -436,6 +619,8 @@ def get_player_games(player_name: str, last_n: int = 15, player_id: str = None, 
                     if str(cand.get("id")) == str(player_id):
                         profile = {**(profile or {}), **{k: v for k, v in cand.items() if v not in (None, "")}}
                         break
+            except UpstreamError:
+                raise
             except Exception:
                 pass
         full_name = (profile or {}).get("name") or player_name
@@ -457,14 +642,7 @@ def get_player_games(player_name: str, last_n: int = 15, player_id: str = None, 
     rows = [_map_game(game) for game in (rows_raw or [])]
     if fresh:
         rows = _merge_recent(rows, full_name or player_name, force=force, team_name=(profile or {}).get("team_name"))
-    if not rows:
-        return pd.DataFrame(), full_name, profile
-    for row in rows:
-        row["opp_abbr"] = (nba_espn.team_abbr(row.get("opponent")) if nba_espn else None) or row.get("abbr")
-    df = pd.DataFrame(rows)
-    df["GAME_DATE"] = pd.to_datetime(df["GAME_DATE"], errors="coerce")
-    df = df.sort_values("GAME_DATE", ascending=False)
-    return df.head(int(last_n)), full_name, profile
+    return _finish_games(rows, last_n), full_name, profile
 
 
 def _apply_prop(df, prop: str):
@@ -558,10 +736,12 @@ def _recommend(market):
         lean = "NEUTRAL"
     # v19: symmetric strength, an UNDER as clear as an OVER gets the same stars.
     strength = max(hit, 100 - hit)
+    # v19b: "Sin tendencia clara" (and tiny samples) is 1 star; strength grows with the
+    # distance from 50%: 65%+ -> 4, 75%+ over 8+ games -> 5.
     if games < 5:
-        conf = 2
+        conf = 1
     elif lean == "NEUTRAL":
-        conf = 3 if 45 <= hit <= 55 else 2
+        conf = 2 if strength >= 60 else 1
     elif strength >= 75 and games >= 8:
         conf = 5
     elif strength >= 65:

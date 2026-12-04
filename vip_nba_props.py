@@ -223,11 +223,12 @@ def fetch_injuries() -> dict[str, dict]:
     """
     index: dict[str, dict] = {}
     try:
-        data = nba.api_get(
-            "/injuries",
-            {"sport": "basketball", "league": "nba", "limit": 200},
-            ttl=nba.CACHE_TTL_LIVE,
-        )
+        with nba.background():
+            data = nba.api_get(
+                "/injuries",
+                {"sport": "basketball", "league": "nba", "limit": 200},
+                ttl=nba.CACHE_TTL_LIVE,
+            )
         payload = data.get("data") if isinstance(data, dict) else data
         rows = []
         if isinstance(payload, dict):
@@ -265,7 +266,8 @@ def _roster_players(team_id) -> list[dict]:
     if not team_id:
         return []
     try:
-        data = nba.get_nba_roster(str(team_id))
+        with nba.background():
+            data = nba.get_nba_roster(str(team_id))
     except Exception:
         return []
     players = [p for p in (data.get("players") or []) if p and p.get("id") and p.get("name")]
@@ -281,7 +283,8 @@ def _roster_players(team_id) -> list[dict]:
 
 def _player_logs(player_name, player_id, last_n=LOOKBACK_SEASON) -> tuple[list[dict], dict]:
     try:
-        df, full_name, profile = nba.get_player_games(player_name or "", last_n, player_id=player_id)
+        with nba.background():
+            df, full_name, profile = nba.get_player_games(player_name or "", last_n, player_id=player_id)
     except Exception:
         return [], {}
     if df is None or getattr(df, "empty", True):

@@ -298,3 +298,111 @@ def market_lines(athlete_id: str, team_name: str) -> dict:
     if not lines:
         return {}
     return {"lines": lines, "event": ev, "source": "DraftKings"}
+
+
+# ---------------------------------------------------------------------------
+# v19b: full fallback catalog. When BigBalls is rate-limited/down, search, rosters and
+# player cards keep working from ESPN. Their ids are prefixed ("espn:<athlete>",
+# "espn:t<team>") so the rest of the app can tell them apart from BigBalls UUIDs.
+# ---------------------------------------------------------------------------
+POPULAR = {"LAL", "BOS", "GSW", "NYK", "DAL", "MIA", "DEN", "MIL", "OKC", "MIN", "PHI", "SAS"}
+TTL_CATALOG = 12 * 3600
+
+
+def list_teams() -> list[dict]:
+    data = _get(f"{SITE}/teams", None, ttl=TTL_CATALOG)
+    out = []
+    try:
+        teams = data["sports"][0]["leagues"][0]["teams"]
+    except Exception:
+        return []
+    for item in teams:
+        t = item.get("team") or {}
+        std = ESPN_TO_STD.get(t.get("abbreviation"), t.get("abbreviation"))
+        logos = t.get("logos") or []
+        out.append({
+            "id": f"espn:t{t.get('id')}",
+            "name": t.get("displayName"),
+            "short_name": std,
+            "logo": (logos[0] or {}).get("href") if logos else None,
+            "league": "NBA",
+            "popular": std in POPULAR,
+        })
+    out.sort(key=lambda x: (not x["popular"], x["name"] or ""))
+    return out
+
+
+def search(query: str, limit: int = 8) -> dict:
+    q = (query or "").strip()
+    if len(q) < 2:
+        return {"teams": [], "players": []}
+    ql = q.lower()
+    teams = [t for t in list_teams() if ql in (t["name"] or "").lower() or ql == (t["short_name"] or "").lower()][:limit]
+    players = []
+    data = _get(f"{WEB}/search/v2", {"query": q, "limit": limit, "type": "player"}, ttl=TTL_IDS)
+    for block in (data or {}).get("results") or []:
+        for item in block.get("contents") or []:
+            if item.get("defaultLeagueSlug") != "nba":
+                continue
+            m = re.search(r"~a:(\d+)", item.get("uid") or "")
+            if not m:
+                continue
+            players.append({
+                "id": f"espn:{m.group(1)}",
+                "name": item.get("displayName"),
+                "position": None,
+                "number": None,
+                "photo": (item.get("image") or {}).get("default"),
+                "team_id": None,
+                "team_name": item.get("subtitle"),
+                "nationality": None,
+                "age": None,
+            })
+    return {"teams": teams, "players": players[:limit]}
+
+
+def athlete_profile(athlete_id: str) -> Optional[dict]:
+    data = _get(f"{WEB}/common/v3/sports/basketball/nba/athletes/{athlete_id}", None, ttl=TTL_CATALOG)
+    a = (data or {}).get("athlete") or {}
+    if not a.get("id"):
+        return None
+    team = a.get("team") or {}
+    return {
+        "id": f"espn:{a['id']}",
+        "name": a.get("displayName"),
+        "position": (a.get("position") or {}).get("abbreviation"),
+        "number": a.get("jersey"),
+        "photo": (a.get("headshot") or {}).get("href"),
+        "team_id": f"espn:t{team.get('id')}" if team.get("id") else None,
+        "team_name": team.get("displayName"),
+        "nationality": None,
+        "age": a.get("age"),
+    }
+
+
+def roster(team_ref: str) -> dict:
+    """team_ref: 'espn:t13' or a team name. -> {'team': {...}, 'players': [...]}"""
+    tid = None
+    team = None
+    for t in list_teams():
+        if t["id"] == team_ref or (t["name"] or "").lower() == str(team_ref).lower():
+            team, tid = t, t["id"].split(":t")[1]
+            break
+    if not tid:
+        return {"team": None, "players": []}
+    data = _get(f"{SITE}/teams/{tid}/roster", None, ttl=TTL_CATALOG)
+    players = []
+    for a in (data or {}).get("athletes") or []:
+        players.append({
+            "id": f"espn:{a.get('id')}",
+            "name": a.get("displayName") or a.get("fullName"),
+            "position": (a.get("position") or {}).get("abbreviation"),
+            "number": a.get("jersey"),
+            "photo": (a.get("headshot") or {}).get("href"),
+            "team_id": team["id"],
+            "team_name": team["name"],
+            "nationality": None,
+            "age": a.get("age"),
+        })
+    players.sort(key=lambda p: ((p.get("number") or "99").zfill(3), p.get("name") or ""))
+    return {"team": team, "players": players}
