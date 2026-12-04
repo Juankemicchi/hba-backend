@@ -32,7 +32,7 @@ SLATE_TTL = 45 * 60
 STALE_MAX = 12 * 60 * 60
 MAX_FIXTURES = 6                # per-league slates (filters)
 ALL_MAX_ANALYZED = 60           # v12: main card analyzes every eligible fixture of the day (15-game venue samples)
-ALL_MAX_ODDS_PROBES = 90        # v12: odds lookups used to pre-screen fixtures (1 call each, cached)
+ALL_MAX_ODDS_PROBES = 120       # v12: odds lookups used to pre-screen fixtures (1 call each, cached)
 CARD_BUILD_CALL_CAP = 1500      # v12: call budget of the cycle that builds the day's card (before it is frozen)
 CARD_BUILD_RESERVE = 3500       # v12: calls always left untouched for the rest of the API-Football day
 OVERNIGHT_GRADE_EVERY = 30 * 60  # v12: overnight grading cadence (00:00-07:00 Bogotá)
@@ -62,6 +62,9 @@ ALL_LEAGUE_IDS = [c["id"] for c in FOOTBALL_COMPETITIONS]
 
 # Extra odds-rich leagues scanned for the main card only (not shown as filters).
 EXTRA_SCAN_IDS = [3, 848, 88, 94, 40, 144, 203, 307, 98, 292, 11]
+# v14: more domestic leagues with full match statistics (corners/cards/shots) so quiet days
+# still have enough fixtures. Cups are left out (team samples inside a cup are too short).
+EXTRA_SCAN_IDS += [41, 42, 141, 136, 79, 62, 179, 207, 218, 119, 197, 106, 345, 72, 265, 242, 281, 268, 188, 305, 301, 233, 16, 17]
 # Modest default "all" set — popular + local. Still capped at MAX_FIXTURES.
 ALL_PRIORITY_IDS = [239, 71, 39, 140, 2, 135, 13]
 
@@ -1756,12 +1759,12 @@ def _all_half_lines(odds_index: dict, bet_id: Optional[int]) -> list[float]:
     return sorted(lines)
 
 
-def _safe_candidates_compute(fx: dict) -> list[dict]:
+def _safe_candidates_compute(fx: dict, keep_samples: bool = False, with_extras: bool = True) -> list[dict]:
     home_id, away_id, league_id = fx.get("home_id"), fx.get("away_id"), fx.get("league_id")
     if not home_id or not away_id or not league_id:
         return []
     odds_index = get_fixture_odds(fx.get("fixture_id"))
-    extras = get_fixture_odds_extra(fx.get("fixture_id"))
+    extras = get_fixture_odds_extra(fx.get("fixture_id")) if with_extras else {}
     if not odds_index and not extras:
         return []
     home_a, home_fb = _venue_analysis(home_id, league_id, "home")
@@ -1814,7 +1817,8 @@ def _safe_candidates_compute(fx: dict) -> list[dict]:
                     )
                     if c:
                         cands.append(c)
-    cands.extend(_extra_candidates(fx, home_a, away_a, extras, any_fb))
+    if extras:
+        cands.extend(_extra_candidates(fx, home_a, away_a, extras, any_fb))
     keep = []
     for c in cands:
         try:
@@ -1823,7 +1827,7 @@ def _safe_candidates_compute(fx: dict) -> list[dict]:
         except (TypeError, ValueError):
             continue
         if SAFE_MIN_ODD <= odd <= SAFE_MAX_ODD and mp >= SAFE_MIN_MODEL:
-            for k in ("sample_values", "recent_flags", "recent_values", "logo"):
+            for k in (("logo",) if keep_samples else ("sample_values", "recent_flags", "recent_values", "logo")):
                 c.pop(k, None)
             keep.append(c)
     return keep
@@ -2369,6 +2373,112 @@ def _sample_recent_hits(pick: dict) -> bool:
     return v <= line if side == "Under" else v > line
 
 
+MAXIMA_MIN_ODD_ALT = 1.30          # v14: floor for Máxima (1.30-1.39 needs hit >= 85)
+MAXIMA_LOW_ODD_MIN_HIT = 85.0
+ALT_MAXIMA_MARKETS = {"goals_total", "corners_total", "goals_for", "corners_for"}  # gradeable, no cards
+MAX_MAXIMA_PER_CARD = 3
+SAFEST_MIN_HIT = 75.0               # "Pick más seguro del día" (shown only when there is no Máxima)
+
+
+def _alt_maxima_candidates(fx: dict) -> list[dict]:
+    """v14: safer alternate O/U lines of one fixture (e.g. Under N+1, corners Over N-1) that pass
+    every Máxima rule. Uses the team samples and odds already fetched for the card (no new calls
+    for O/U), strict odds consensus (3+ books) and the normal edge range."""
+    _relax.on, _relax.min_odd, _relax.min_edge = True, MAXIMA_MIN_ODD_ALT, MIN_EDGE
+    try:
+        cands = _safe_candidates_compute(fx, keep_samples=True, with_extras=False)
+    except Exception:
+        cands = []
+    finally:
+        _relax.on = False
+        _relax.min_odd, _relax.min_edge = RELAX_MIN_ODD, RELAX_MIN_EDGE
+    out = []
+    for c in cands:
+        if (c.get("market") or "") not in ALT_MAXIMA_MARKETS:
+            continue
+        if int(c.get("bookmakers") or 0) < MIN_BOOKS_CARD:
+            continue
+        c["alt_line"] = True
+        if _maxima_block(c) is None and _v12_football_block(c) is None:
+            out.append(c)
+    return out
+
+
+def _pick_key(c: dict) -> tuple:
+    return (c.get("fixture_id") or c.get("match"), c.get("market"), c.get("entity"))
+
+
+def _ensure_maxima(picks: list[dict], pool: list[dict], cap: int) -> list[dict]:
+    """v14: Máxima supply. The card used to keep the top 8 by edge x confidence and only then
+    check Máxima, so a qualifying pick ranked 9th was lost. Now every candidate that passes all
+    Máxima rules (strict or alternate line) competes for up to 3 slots; it replaces the same
+    market of that match, or the weakest non-Máxima pick. The label rules are unchanged."""
+    qual = []
+    seen = set()
+    for c in sorted(pool, key=lambda c: (-_top3_score(c), -_safe_float(c.get("edge")))):
+        if c.get("sport", "football") != "football" or not c.get("odds_verified"):
+            continue
+        e = _safe_float(c.get("edge"))
+        if e < MIN_EDGE or e > MAX_EDGE or _v12_football_block(c) or _maxima_block(c) is not None:
+            continue
+        k = _pick_key(c)
+        if k in seen:
+            continue
+        seen.add(k)
+        qual.append(c)
+    out = list(picks)
+    added = 0
+    for c in qual:
+        if sum(1 for p in out if _maxima_block(p) is None) >= MAX_MAXIMA_PER_CARD:
+            break
+        k = _pick_key(c)
+        same = [i for i, p in enumerate(out) if _pick_key(p) == k]
+        if same:
+            if _maxima_block(out[same[0]]) is None:
+                continue
+            c.pop("score", None)
+            out[same[0]] = c
+            added += 1
+            continue
+        fid = k[0]
+        in_fx = [i for i, p in enumerate(out) if (p.get("fixture_id") or p.get("match")) == fid]
+        weak = [i for i in range(len(out)) if _maxima_block(out[i]) is not None]
+        c.pop("score", None)
+        if len(in_fx) >= MAX_PICKS_PER_FIXTURE:
+            repl = [i for i in in_fx if i in weak]
+            if not repl:
+                continue
+            out[repl[-1]] = c
+        elif len(out) >= cap:
+            if not weak:
+                break
+            out[weak[-1]] = c
+        else:
+            out.append(c)
+        added += 1
+    if added:
+        print(f"HBA-MAXIMA-SUPPLY added={added} qualified={len(qual)}", flush=True)
+    for i, p in enumerate(out, start=1):
+        p["rank"] = i
+    return out
+
+
+def _mark_safest(picks: list[dict]) -> None:
+    """v14: when the card has no Máxima, flag its single safest pick as 'Pick más seguro del
+    día'. It is NOT Máxima (the label says so); it only needs hit >= 75 and 3+ books."""
+    for p in picks:
+        p.pop("pick_mas_seguro", None)
+    if any(p.get("maxima_confianza") for p in picks):
+        return
+    pool = [p for p in picks if (p.get("sport") or "football") == "football"
+            and int(p.get("bookmakers") or 0) >= MIN_BOOKS_CARD and _safe_float(p.get("hit_rate")) >= SAFEST_MIN_HIT
+            and (p.get("market") or "") not in {"1x2", "moneyline"}]
+    if not pool:
+        return
+    best = max(pool, key=lambda p: (_safe_float(p.get("model_prob")), _safe_float(p.get("hit_rate")), _safe_float(p.get("edge"))))
+    best["pick_mas_seguro"] = True
+
+
 def _maxima_block(pick: dict) -> Optional[str]:
     """None when the pick meets every Máxima confianza rule, else the first rule it fails."""
     if (pick.get("sport") or "football") != "football":
@@ -2393,8 +2503,13 @@ def _maxima_block(pick: dict) -> Optional[str]:
         return f"muestra<12({games})"
     if books < 3:
         return f"casas<3({books})"
-    if odd < 1.40:
-        return "cuota<1.40"
+    # v14: safer alternate lines may price 1.30-1.39, but only with an even higher hit rate.
+    if odd < MAXIMA_MIN_ODD_ALT:
+        return f"cuota<{MAXIMA_MIN_ODD_ALT:.2f}"
+    if odd < 1.40 and hit < MAXIMA_LOW_ODD_MIN_HIT:
+        return f"cuota<1.40_hit<{MAXIMA_LOW_ODD_MIN_HIT:g}"
+    if float(pick.get("edge") or 0) > MAX_EDGE:
+        return "edge>max"
     if edge < MIN_EDGE:
         return "edge"
     if int(pick.get("confidence") or 0) < 5:
@@ -2603,6 +2718,7 @@ def _build_football(league_id: Optional[int]) -> dict:
         max_analyzed, max_probes = ALL_MAX_ANALYZED, ALL_MAX_ODDS_PROBES
         shown = _trim_fixtures(fixtures, 40)
     candidates = []
+    alt_pool: list[dict] = []
     analyzed = probed = 0
     budget_stop = False
     # v12 phase 1: odds first. One cached /odds call per fixture (the day's fixture list
@@ -2635,13 +2751,19 @@ def _build_football(league_id: Optional[int]) -> dict:
             break
         analyzed += 1
         candidates.extend(_picks_for_football_fixture(fx))
+        try:
+            alt_pool.extend(_alt_maxima_candidates(fx))
+        except Exception:
+            pass
     picks = _rank_top(candidates, FOOTBALL_DAILY_CAP)
+    picks = _ensure_maxima(picks, candidates + alt_pool, FOOTBALL_DAILY_CAP)
     ai = bool(os.getenv("XAI_API_KEY"))
     if picks:
         picks = _explain_with_grok(picks)
     _cap_cards_confidence(picks)
     picks = _apply_maxima_confianza(picks)
     picks = _mark_top3(picks)
+    _mark_safest(picks)
     first_ko = None
     for fx in pickable:
         dt = _parse_kickoff(fx.get("kickoff") or fx.get("date"))
@@ -3052,6 +3174,8 @@ def _slate_from_history(sport: str, league_id: Optional[int]) -> Optional[dict]:
             "fair_prob": raw.get("fair_prob"),
             "bookmakers": raw.get("bookmakers"),
             "risk": raw.get("risk"),
+            "pick_mas_seguro": bool(raw.get("pick_mas_seguro")),
+            "alt_line": bool(raw.get("alt_line")),
             "result": r.get("result") or "pendiente",
             "match_status": _frozen_status(r, now),
             "frozen": True,
@@ -3075,7 +3199,7 @@ def _slate_from_history(sport: str, league_id: Optional[int]) -> Optional[dict]:
         "sport": sport,
         "league": league_id,
         "fixtures": fixtures,
-        "picks": _order_frozen(picks),
+        "picks": _frozen_with_safest(_order_frozen(picks)),
         "frozen": True,
         "ai_explained": False,
         "empty_reason": None,
@@ -3084,6 +3208,16 @@ def _slate_from_history(sport: str, league_id: Optional[int]) -> Optional[dict]:
         "from_history": True,
         "generated_at": datetime.now(BOGOTA).strftime("%Y-%m-%d %H:%M"),
     }
+
+
+def _frozen_with_safest(picks: list[dict]) -> list[dict]:
+    """The frozen card's 'Pick más seguro del día' is derived from its stored numbers, so it is
+    the same on every read (and also works for cards published before v14)."""
+    try:
+        _mark_safest([p for p in picks if (p.get("sport") or "football") == "football"])
+    except Exception:
+        pass
+    return picks
 
 
 def get_daily_picks(sport: str = "all", league_id: Optional[int] = None) -> dict:
