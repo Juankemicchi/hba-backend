@@ -165,7 +165,15 @@ def _consume_one_call():
             _quota_state["remaining"] = max(0, int(_quota_state["remaining"]) - 1)
         if _quota_state.get("current") is not None:
             _quota_state["current"] = int(_quota_state["current"]) + 1
-        return _quota_state.get("remaining"), _quota_state.get("process_calls")
+        cur, lim = _quota_state.get("current"), _quota_state.get("limit_day")
+        out = (_quota_state.get("remaining"), _quota_state.get("process_calls"))
+    try:  # v14: 70% / 90% daily usage alerts (logged once per level per day)
+        if cur is not None:
+            from api_usage import check_alert
+            check_alert(int(cur), int(lim or 7500))
+    except Exception:
+        pass
+    return out
 
 
 def quota_remaining(refresh: bool = False):
