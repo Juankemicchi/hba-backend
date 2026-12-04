@@ -96,9 +96,10 @@ def _get(url: str, params=None, ttl: int = 600, force: bool = False):
     try:
         r = requests.get(url, params=params, headers=UA, timeout=8)
         if r.status_code != 200:
-            raise ValueError(r.status_code)
+            raise ValueError(f"http {r.status_code}")
         data = r.json()
-    except Exception:
+    except Exception as exc:
+        _log_fail(url, exc)
         return item[1] if item else None
     with _lock:
         _cache[key] = (now, data)
@@ -108,7 +109,42 @@ def _get(url: str, params=None, ttl: int = 600, force: bool = False):
     return data
 
 
-def find_athlete_id(name: str) -> Optional[str]:
+_fail_log: dict = {}
+
+
+def _log_fail(url: str, exc) -> None:
+    host = url.split("/")[2] if "//" in url else url
+    now = time.time()
+    if now - _fail_log.get(host, 0) > 600:
+        _fail_log[host] = now
+        print(f"HBA-ESPN fail host={host} err={str(exc)[:120]}", flush=True)
+
+
+def _roster_athlete_id(name: str, team_name: Optional[str]) -> Optional[str]:
+    abbr = team_abbr(team_name)
+    if not abbr:
+        return None
+    espn_code = {v: k for k, v in ESPN_TO_STD.items()}.get(abbr, abbr).lower()
+    data = _get(f"{SITE}/teams/{espn_code}/roster", None, ttl=12 * 3600)
+    target = _norm(name)
+    for a in (data or {}).get("athletes") or []:
+        if _norm(a.get("displayName") or a.get("fullName")) == target:
+            return str(a.get("id"))
+    return None
+
+
+def find_athlete_id(name: str, team_name: Optional[str] = None) -> Optional[str]:
+    """ESPN athlete id: team roster first (site API), then ESPN search."""
+    try:
+        rid = _roster_athlete_id(name, team_name)
+    except Exception:
+        rid = None
+    if rid:
+        return rid
+    return _search_athlete_id(name)
+
+
+def _search_athlete_id(name: str) -> Optional[str]:
     """ESPN athlete id for an NBA player name (exact normalized match preferred)."""
     target = _norm(name)
     if not target:

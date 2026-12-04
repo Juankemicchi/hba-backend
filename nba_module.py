@@ -403,14 +403,14 @@ def _fetch_player(player_id: str):
     return None
 
 
-def _merge_recent(rows, full_name, force=False):
+def _merge_recent(rows, full_name, force=False, team_name=None):
     """v19: BigBalls can lag a few days. Add any newer game from ESPN's public log.
 
     BigBalls rows win on the same date (they match the official box scores)."""
     if nba_espn is None or not full_name:
         return rows
     try:
-        aid = nba_espn.find_athlete_id(full_name)
+        aid = nba_espn.find_athlete_id(full_name, team_name)
         extra = nba_espn.recent_games(aid, force=force) if aid else []
     except Exception:
         extra = []
@@ -447,7 +447,7 @@ def get_player_games(player_name: str, last_n: int = 15, player_id: str = None, 
         rows_raw = rows_raw.get("data") or rows_raw.get("games") or rows_raw.get("log") or []
     rows = [_map_game(game) for game in (rows_raw or [])]
     if fresh:
-        rows = _merge_recent(rows, full_name or player_name, force=force)
+        rows = _merge_recent(rows, full_name or player_name, force=force, team_name=(profile or {}).get("team_name"))
     if not rows:
         return pd.DataFrame(), full_name, profile
     for row in rows:
@@ -607,7 +607,7 @@ def analyze_nba_player(player=None, player_id=None, last_n=10, lines=None, marke
     espn_id = None
     if nba_espn is not None:
         try:
-            espn_id = nba_espn.find_athlete_id(full_name or player or "")
+            espn_id = nba_espn.find_athlete_id(full_name or player or "", team_name)
             if espn_id and team_name:
                 market_info = nba_espn.market_lines(espn_id, team_name) or {}
         except Exception:
