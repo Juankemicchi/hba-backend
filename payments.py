@@ -81,13 +81,22 @@ def paddle_api_base() -> str:
 READY = {"wompi": wompi_ready, "paddle": paddle_ready}
 
 
+def preferred_provider(country: Optional[str]) -> str:
+    """Provider we intend to use for this visitor, even if keys are not configured yet."""
+    forced = _env("PAY_PROVIDER_FORCE").lower()
+    if forced in READY:
+        return forced
+    cc = (country or "").strip().upper()[:2]
+    preferred = (_env("PAY_PROVIDER_CO") or "wompi").lower() if cc == "CO" else (_env("PAY_PROVIDER_DEFAULT") or "paddle").lower()
+    return preferred if preferred in READY else "paddle"
+
+
 def choose_provider(country: Optional[str]) -> Optional[str]:
     forced = _env("PAY_PROVIDER_FORCE").lower()
     if forced in READY:
         return forced if READY[forced]() else None
-    cc = (country or "").strip().upper()[:2]
-    preferred = (_env("PAY_PROVIDER_CO") or "wompi").lower() if cc == "CO" else (_env("PAY_PROVIDER_DEFAULT") or "paddle").lower()
-    if preferred in READY and READY[preferred]():
+    preferred = preferred_provider(country)
+    if READY[preferred]():
         return preferred
     for name, ready in READY.items():
         if ready():
@@ -202,7 +211,9 @@ def rpc(name: str, args: dict) -> Any:
 
 
 def plan_view(plan: dict, provider: Optional[str], country: Optional[str]) -> dict:
-    cop = (provider == "wompi") or (provider is None and (country or "").upper() == "CO")
+    # Currency follows the provider that will charge (or is intended to). Paddle-only shows USD, including in CO.
+    billing = provider or preferred_provider(country)
+    cop = billing == "wompi"
     return {
         "code": plan["code"],
         "name": plan["name"],

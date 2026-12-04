@@ -108,6 +108,23 @@ def test_provider_choice(monkeypatch):
     assert payments.choose_provider("CO") == "paddle"
 
 
+def test_plan_view_currency_follows_preferred_provider(monkeypatch):
+    clear(monkeypatch)
+    plan = {"code": "vip_monthly", "name": "VIP mensual", "price_usd": 9.99, "price_cop": 39900, "interval_days": 30, "benefits": []}
+    # Default preference: Wompi in CO (COP), Paddle elsewhere (USD), even with no keys.
+    v = payments.plan_view(plan, None, "CO")
+    assert v["currency"] == "COP" and v["price"] == 39900
+    v = payments.plan_view(plan, None, "US")
+    assert v["currency"] == "USD" and float(v["price"]) == 9.99
+    # Production: Paddle for everyone, including Colombia.
+    monkeypatch.setenv("PAY_PROVIDER_CO", "paddle")
+    v = payments.plan_view(plan, None, "CO")
+    assert v["currency"] == "USD" and float(v["price"]) == 9.99
+    # An actual Wompi checkout still displays COP.
+    v = payments.plan_view(plan, "wompi", "CO")
+    assert v["currency"] == "COP" and v["price"] == 39900
+
+
 def test_wompi_checkout_amount_is_server_side(monkeypatch):
     clear(monkeypatch)
     for k, v in {"WOMPI_PUBLIC_KEY": "pub_test_x", "WOMPI_INTEGRITY_SECRET": "test_integrity_s", "WOMPI_EVENTS_SECRET": "e",
