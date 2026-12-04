@@ -33,6 +33,9 @@ PATH_LIMITS = [
     ("/api/football/analyze", "analyze_public", 60, 30),
     ("/api/nba/analyze", "analyze_public", 60, 30),
     ("/football/", "analyze_public", 60, 30),
+    ("/api/pay/checkout", "pay_checkout", 60, 6),
+    ("/api/pay/webhook", "pay_webhook", 60, 240),
+    ("/api/pay/", "pay", 60, 60),
     ("/api/vip/", "vip", 60, 90),
     ("/api/", "api", 60, 180),
 ]

@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import hmac
 import os
+from datetime import datetime, timezone
 from dataclasses import dataclass
 from typing import Optional
 
@@ -46,6 +47,9 @@ class VipUser:
     subject: Optional[str] = None
     email: Optional[str] = None
     is_vip: bool = True
+    lifetime: bool = False
+    vip_until: Optional[str] = None
+    token: Optional[str] = None
 
 
 def _access_codes() -> set[str]:
@@ -87,7 +91,8 @@ def extract_token(x_vip_token: Optional[str], authorization: Optional[str]) -> O
     return None
 
 
-def _profile_is_vip(user_id: str, user_token: Optional[str] = None) -> Optional[bool]:
+def _profile_vip(user_id: str, user_token: Optional[str] = None) -> Optional[dict]:
+    """v16: effective VIP = vip_lifetime OR is_vip (manual) OR vip_until > now."""
     url = (os.getenv("SUPABASE_URL") or "").rstrip("/")
     if not url or not user_id:
         return None
@@ -100,7 +105,7 @@ def _profile_is_vip(user_id: str, user_token: Optional[str] = None) -> Optional[
     try:
         resp = requests.get(
             f"{url}/rest/v1/profiles",
-            params={"id": f"eq.{user_id}", "select": "is_vip"},
+            params={"id": f"eq.{user_id}", "select": "is_vip,vip_lifetime,vip_until"},
             headers={
                 "apikey": key,
                 "Authorization": f"Bearer {token}",
@@ -111,10 +116,24 @@ def _profile_is_vip(user_id: str, user_token: Optional[str] = None) -> Optional[
             return None
         rows = resp.json() or []
         if not rows:
-            return False
-        return bool(rows[0].get("is_vip"))
+            return {"is_vip": False, "lifetime": False, "vip_until": None}
+        row = rows[0]
+        until = row.get("vip_until")
+        active_until = False
+        if until:
+            try:
+                active_until = datetime.fromisoformat(str(until).replace("Z", "+00:00")) > datetime.now(timezone.utc)
+            except Exception:
+                active_until = False
+        lifetime = bool(row.get("vip_lifetime"))
+        return {"is_vip": bool(row.get("is_vip")) or lifetime or active_until, "lifetime": lifetime, "vip_until": until}
     except Exception:
         return None
+
+
+def _profile_is_vip(user_id: str, user_token: Optional[str] = None) -> Optional[bool]:
+    info = _profile_vip(user_id, user_token)
+    return None if info is None else bool(info["is_vip"])
 
 
 def verify_supabase_token(token: str) -> Optional[VipUser]:
@@ -154,8 +173,9 @@ def verify_supabase_token(token: str) -> Optional[VipUser]:
     email = payload.get("email")
     if not uid:
         return None
-    flag = _profile_is_vip(str(uid), user_token=token)
-    return VipUser(source="supabase", subject=str(uid), email=email, is_vip=bool(flag))
+    info = _profile_vip(str(uid), user_token=token) or {}
+    return VipUser(source="supabase", subject=str(uid), email=email, is_vip=bool(info.get("is_vip")),
+                   lifetime=bool(info.get("lifetime")), vip_until=info.get("vip_until"), token=token)
 
 
 def _locked_out(request: Optional[Request]) -> str:
@@ -196,6 +216,26 @@ def require_vip(
             raise HTTPException(status_code=403, detail="Tu cuenta aún no tiene acceso VIP")
     note_auth_failure(ip, "vip")
     raise HTTPException(status_code=401, detail="Token VIP inválido")
+
+
+def require_user(
+    request: Request,
+    x_vip_token: Optional[str] = Header(None, alias="X-VIP-Token"),
+    authorization: Optional[str] = Header(None),
+) -> VipUser:
+    """v16: any signed-in Supabase user (VIP or not), e.g. for checkout and payment status."""
+    token = extract_token(x_vip_token, authorization)
+    ip = client_ip(request) if request is not None else "unknown"
+    if not token or token.count(".") != 2 or len(token) > 4096:
+        note_auth_failure(ip, "user")
+        raise HTTPException(status_code=401, detail="Inicia sesión para continuar")
+    user = verify_supabase_token(token)
+    if not user:
+        note_auth_failure(ip, "user")
+        if auth_locked(ip):
+            raise HTTPException(status_code=429, detail="Demasiados intentos. Espera unos minutos e inténtalo de nuevo.")
+        raise HTTPException(status_code=401, detail="Tu sesión expiró. Inicia sesión de nuevo.")
+    return user
 
 
 def require_admin(request: Request, x_admin_token: Optional[str] = Header(None, alias="X-Admin-Token")) -> bool:

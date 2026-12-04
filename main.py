@@ -35,6 +35,7 @@ from football_stats import (
 from vip_access import (
     require_vip,
     require_admin,
+    require_user,
     public_config,
     set_user_vip,
     supabase_admin_ready,
@@ -49,6 +50,7 @@ from vip_chat import ChatRequest, vip_chat
 from pydantic import BaseModel
 from fastapi.responses import JSONResponse
 import security as sec
+import payments
 import api_usage
 from typing import Optional, Union, Any, List
 import os
@@ -926,7 +928,8 @@ def vip_config():
 
 @app.get("/api/vip/me")
 def vip_me(user=Depends(require_vip)):
-    return {"ok": True, "source": user.source, "is_vip": True, "email": user.email}
+    return {"ok": True, "source": user.source, "is_vip": True, "email": user.email,
+            "lifetime": bool(user.lifetime), "vip_until": user.vip_until}
 
 
 @app.get("/api/vip/competitions")
@@ -1003,16 +1006,96 @@ def admin_set_vip(request: AdminVipRequest, _admin=Depends(require_admin)):
 
 @app.post("/api/vip/webhooks/mercadopago")
 async def vip_webhook_mercadopago(request: Request):
-    if not payment_secret("mercadopago"):
-        return {"ok": False, "detail": "Pasarela Mercado Pago no configurada"}
-    # Hook: verify signature with MERCADOPAGO_WEBHOOK_SECRET, map payer to profiles, set is_vip.
     _ = await request.body()
-    return {"ok": False, "detail": "Webhook recibido; el procesamiento se activará cuando la pasarela esté conectada"}
+    return {"ok": False, "detail": "Mercado Pago no está integrado; usa Wompi o Paddle"}
+
+
+# ---------------------------------------------------------------- v16 payments
+class CheckoutRequest(BaseModel):
+    plan: Optional[str] = None
+    country: Optional[str] = None
+
+
+@app.get("/api/pay/config")
+def pay_config_route(country: Optional[str] = None):
+    try:
+        return payments.pay_config(country)
+    except Exception:
+        return {"enabled": False, "provider": None, "message": payments.SOON_MESSAGE, "plan": None}
+
+
+@app.post("/api/pay/checkout")
+def pay_checkout_route(body: CheckoutRequest, user=Depends(require_user)):
+    if user.lifetime:
+        return {"ok": False, "available": True, "message": "Tu cuenta ya tiene VIP de por vida."}
+    try:
+        return payments.create_checkout(str(user.subject), user.email, (body.plan or "")[:40] or None, (body.country or "")[:2] or None)
+    except Exception as e:
+        print(f"[pay] checkout error: {type(e).__name__}: {str(e)[:160]}")
+        raise HTTPException(status_code=502, detail="No pudimos iniciar el pago. Inténtalo de nuevo en unos minutos.")
+
+
+@app.get("/api/pay/status")
+def pay_status_route(wompi_id: Optional[str] = None, user=Depends(require_user)):
+    if wompi_id and payments.wompi_ready() and payments.db_ready():
+        # Faster than waiting for the webhook: read the transaction from Wompi's public API
+        # and apply it only if the reference belongs to this user (amount re-checked in the DB).
+        try:
+            tx = payments.wompi_fetch_tx(wompi_id)
+            if tx and tx.get("reference") and payments.owns_reference(user.token, tx["reference"]):
+                st = payments.WOMPI_STATUS.get(str(tx.get("status") or "").upper())
+                if st and st != "voided":
+                    payments.apply_wompi_tx(tx, st)
+        except Exception as e:
+            print(f"[pay] wompi reconcile error: {type(e).__name__}")
+    return payments.my_status(user.token)
+
+
+async def _wompi_webhook(request: Request):
+    secret = os.getenv("WOMPI_EVENTS_SECRET") or ""
+    raw = await request.body()
+    if not secret:
+        return JSONResponse({"ok": False, "detail": "Wompi no configurado"}, status_code=503)
+    try:
+        event = json.loads(raw or b"{}")
+    except Exception:
+        return JSONResponse({"ok": False, "detail": "JSON inválido"}, status_code=400)
+    if not payments.wompi_verify(event, request.headers.get("x-event-checksum"), secret):
+        print("[pay] wompi webhook: invalid signature")
+        return JSONResponse({"ok": False, "detail": "Firma inválida"}, status_code=401)
+    try:
+        result = payments.handle_wompi_event(event)
+    except Exception as e:
+        print(f"[pay] wompi webhook error: {type(e).__name__}: {str(e)[:160]}")
+        return JSONResponse({"ok": False, "detail": "Error temporal"}, status_code=500)  # Wompi retries
+    print(f"[pay] wompi event {event.get('event')} -> {(result or {}).get('result')}")
+    return {"ok": True}
+
+
+@app.post("/api/pay/webhook/wompi")
+async def pay_webhook_wompi(request: Request):
+    return await _wompi_webhook(request)
 
 
 @app.post("/api/vip/webhooks/wompi")
 async def vip_webhook_wompi(request: Request):
-    if not payment_secret("wompi"):
-        return {"ok": False, "detail": "Pasarela Wompi no configurada"}
-    _ = await request.body()
-    return {"ok": False, "detail": "Webhook recibido; el procesamiento se activará cuando la pasarela esté conectada"}
+    return await _wompi_webhook(request)
+
+
+@app.post("/api/pay/webhook/paddle")
+async def pay_webhook_paddle(request: Request):
+    secret = os.getenv("PADDLE_WEBHOOK_SECRET") or ""
+    raw = await request.body()
+    if not secret:
+        return JSONResponse({"ok": False, "detail": "Paddle no configurado"}, status_code=503)
+    if not payments.paddle_verify(raw, request.headers.get("paddle-signature"), secret):
+        print("[pay] paddle webhook: invalid signature")
+        return JSONResponse({"ok": False, "detail": "Firma inválida"}, status_code=401)
+    try:
+        event = json.loads(raw or b"{}")
+        result = payments.handle_paddle_event(event)
+    except Exception as e:
+        print(f"[pay] paddle webhook error: {type(e).__name__}: {str(e)[:160]}")
+        return JSONResponse({"ok": False, "detail": "Error temporal"}, status_code=500)  # Paddle retries
+    print(f"[pay] paddle event {event.get('event_type')} -> {(result or {}).get('result')}")
+    return {"ok": True}
