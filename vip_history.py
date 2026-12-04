@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -660,7 +661,7 @@ def publish_slate(data: dict) -> int:
 # 2026-11-20 Westerlo's corners read 3 about 20 min after FT; the final was 4).
 # So football picks are graded only once the match has been over for a while,
 # grading reads use a short cache, and every graded pick is re-checked once later.
-GRADE_SETTLE_MIN = 60          # minutes after the estimated FT before grading
+GRADE_SETTLE_MIN = 30          # v19: was 60; minutes after the estimated FT before grading (re-checked later)
 REGULAR_MATCH_MIN = 115        # kickoff -> FT incl. half-time and stoppage
 EXTRA_TIME_MIN = 40            # extra time + penalties
 RECHECK_AFTER_MIN = 120        # second look this long after the first grade
@@ -714,7 +715,7 @@ def _nba_row_and_latest(pick: dict):
         name = " ".join(name)
     player_id = pick.get("entity_id")
     try:
-        df, full_name, _profile = nba.get_player_games(name, last_n=NBA_GAMELOG_N, player_id=player_id)
+        df, full_name, _profile = nba.get_player_games(name, last_n=NBA_GAMELOG_N, player_id=player_id, fresh=True)
     except Exception:
         return None, None
     if df is None or getattr(df, "empty", True):
@@ -860,7 +861,20 @@ def recheck_graded(report: dict, limit: int = 120) -> None:
             )
 
 
+_grade_lock = threading.Lock()
+
+
 def grade_pending(limit: int = 200) -> dict:
+    # v19: grading can be kicked by the live-status watcher too; never run two at once.
+    if not _grade_lock.acquire(blocking=False):
+        return {"checked": 0, "graded": 0, "errors": 0, "skipped": "busy", "results": {}}
+    try:
+        return _grade_pending(limit)
+    finally:
+        _grade_lock.release()
+
+
+def _grade_pending(limit: int = 200) -> dict:
     global _grade_fixture_cache
     _grade_fixture_cache = {}
     report = {"checked": 0, "graded": 0, "errors": 0, "skipped": 0, "results": {}}

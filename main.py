@@ -248,7 +248,7 @@ def generate_ai_analysis(player: str, prop: str, line: float, avg: float, hit_ra
         away = matchup.get("away", {}).get("name", "Visitante")
         rival_info = f"\nPróximo partido: {away} vs {home}."
 
-    prompt = f"""Eres un analista de apuestas deportivas profesional.
+    prompt = f"""{AI_ROLE}
 Habla de forma natural.
 
 Datos del jugador:
@@ -259,7 +259,7 @@ Datos del jugador:
 - Hit rate: {hit_rate}% ({hits} de {games} partidos)
 {rival_info}
 
-Genera un análisis de 4 a 6 líneas que incluya promedio vs línea, consistencia, riesgo y conclusión. Sé directo y profesional."""
+Genera un análisis de 4 a 6 líneas que incluya promedio vs línea, consistencia, riesgo y la tendencia de los datos. Sé directo y profesional."""
 
     try:
         response = _grok_complete(
@@ -314,8 +314,8 @@ def _fmt_form(stats):
 def generate_football_team_analysis(ctx: dict):
     team = (ctx.get("team") or {}).get("name") or "Equipo"
     league = ctx.get("league") or {}
-    prompt = f"""Eres un analista de apuestas deportivas profesional.
-Habla de forma natural, en español, como un tipster que analiza fútbol.
+    prompt = f"""{AI_ROLE}
+Habla de forma natural, en español, como un analista de datos de fútbol.
 
 Equipo: {team}
 Liga: {league.get('name') or '-'} ({league.get('country') or ''})
@@ -326,7 +326,7 @@ Lesionados: {_fmt_injuries(ctx.get('injuries'))}
 Últimos partidos:
 {_fmt_matches(ctx.get('recent_matches'))}
 
-Genera un análisis de 4 a 6 líneas sobre el momento del equipo, consistencia, bajas importantes, nivel de riesgo para apostar y una conclusión clara. Sé directo y profesional. No uses listas numeradas."""
+Genera un análisis de 4 a 6 líneas sobre el momento del equipo, consistencia, bajas importantes, nivel de riesgo y una conclusión sobre la tendencia de los datos. Sé directo y profesional. No uses listas numeradas."""
 
     try:
         response = _grok_complete(
@@ -341,8 +341,8 @@ Genera un análisis de 4 a 6 líneas sobre el momento del equipo, consistencia, 
 def generate_football_h2h_analysis(h2h: dict, team1: str, team2: str):
     ctx1 = h2h.get("team1") or {}
     ctx2 = h2h.get("team2") or {}
-    prompt = f"""Eres un analista de apuestas deportivas profesional.
-Habla de forma natural, en español, como un tipster que analiza fútbol.
+    prompt = f"""{AI_ROLE}
+Habla de forma natural, en español, como un analista de datos de fútbol.
 
 Cara a cara: {team1} vs {team2}
 
@@ -365,7 +365,7 @@ Cara a cara: {team1} vs {team2}
 Historial H2H (más reciente primero):
 {_fmt_matches(h2h.get('matches'), 8)}
 
-Genera un análisis de 4 a 6 líneas que compare momento de ambos equipos, el historial, bajas y una conclusión clara para el mercado 1X2 o goles. Sé directo y profesional. No uses listas numeradas."""
+Genera un análisis de 4 a 6 líneas que compare momento de ambos equipos, el historial, bajas y una conclusión sobre lo que muestran los datos para 1X2 o goles. Sé directo y profesional. No uses listas numeradas."""
 
     try:
         response = _grok_complete(
@@ -510,14 +510,70 @@ def _fmt_match_line(row, key):
     return f"- {date} vs {row.get('opponent')} ({row.get('venue')}, {score}): {val}"
 
 
+AI_ROLE = (
+    "Eres el analista de estadísticas deportivas de HBA. HBA es una herramienta de información: "
+    "no recomiendas apuestas, no dices qué hacer con el dinero y no usas palabras como "
+    "'recomiendo', 'apuesta a', 'juega' o 'pick seguro'. Describes qué tendencia muestran los datos "
+    "y su riesgo."
+)
+
+
+def _row_date(row) -> str:
+    return str((row or {}).get("date") or (row or {}).get("GAME_DATE") or "")[:10]
+
+
+def _series_block(values, line=None, is_yesno: bool = False, side_label: str = "") -> str:
+    """v19: chronological series (oldest -> newest, newest tagged) plus server-side counts
+    for the most recent N games, so the model never has to count or guess the order."""
+    rows = [v for v in (values or []) if isinstance(v, dict)]
+    if not rows:
+        return "- Sin serie reciente"
+    if all(_row_date(r) for r in rows):
+        chrono = sorted(rows, key=_row_date)
+    else:
+        chrono = list(reversed(rows))  # callers send newest first
+    n = len(chrono)
+    out = [f"Serie en orden cronológico, del más antiguo (1) al más reciente ({n}):"]
+    for i, r in enumerate(chrono, start=1):
+        opp = r.get("opponent") or "Rival"
+        score = f" {r.get('score')}" if r.get("score") else ""
+        if is_yesno:
+            val = r.get("display") or ("Sí" if r.get("value") in (1, "1", True) else "No")
+            mark = "acierta" if r.get("over") else "falla"
+        else:
+            val = r.get("value")
+            mark = "por encima" if r.get("over") else "por debajo"
+        tag = "  <- MÁS RECIENTE" if i == n else ("  <- más antiguo" if i == 1 and n > 1 else "")
+        out.append(f"{i}. {_row_date(r) or '-'} vs {opp}{score}: {val} ({mark}){tag}")
+    newest_first = list(reversed(chrono))
+    out.append("")
+    out.append("Conteos ya calculados (úsalos tal cual, no cuentes tú):")
+    for k in sorted({w for w in (3, 5, 8, 10, n) if w <= n}):
+        win = newest_first[:k]
+        hits = sum(1 for r in win if r.get("over"))
+        nums = []
+        for r in win:
+            try:
+                nums.append(float(r.get("value")))
+            except (TypeError, ValueError):
+                pass
+        avg = f", promedio {round(sum(nums) / len(nums), 1)}" if nums and not is_yesno else ""
+        if is_yesno:
+            out.append(f"- Últimos {k} (los {k} más recientes): {side_label or 'el lado elegido'} se cumplió {hits}/{k}")
+        else:
+            out.append(f"- Últimos {k} (los {k} más recientes): {hits} por encima de {line} y {k - hits} por debajo{avg}")
+    return "\n".join(out)
+
+
 def generate_props_analysis(kind: str, name: str, ctx: dict, market_key: str = None):
     stats = ctx.get("stats") or {}
     primary = market_key or ctx.get("primary")
     rec = ctx.get("recommendation") or {}
     markets_txt = "\n".join(_fmt_market(m) for m in stats.values() if m and m.get("games"))
-    series = (stats.get(primary) or {}).get("values") or []
-    recent = "\n".join(_fmt_match_line(v, "value") for v in series[:8])
-    rec_txt = f"Inclinación calculada: {rec.get('lean')} {rec.get('line')} {rec.get('label')} (confianza {rec.get('confidence')}/5)."
+    pm = stats.get(primary) or {}
+    series = pm.get("values") or []
+    recent = _series_block(series, pm.get("line"), pm.get("kind") == "yesno")
+    rec_txt = f"Tendencia calculada de los datos: {rec.get('lean')} {rec.get('line')} {rec.get('label')} (fuerza {rec.get('confidence')}/5)."
     extra = ""
     if kind == "team":
         record = ctx.get("record") or {}
@@ -534,7 +590,7 @@ def generate_props_analysis(kind: str, name: str, ctx: dict, market_key: str = N
         team = (ctx.get("team") or {}).get("name") or ""
         extra = f"Equipo: {team}. Partidos con minutos: {ctx.get('played')}. Portero: {ctx.get('is_goalkeeper')}."
 
-    prompt = f"""Eres un analista de apuestas deportivas profesional.
+    prompt = f"""{AI_ROLE}
 Habla en español, breve y basado solo en los datos. 4 a 6 líneas, sin listas numeradas.
 
 {kind.upper()}: {name}
@@ -550,9 +606,11 @@ Detalle del mercado principal ({(stats.get(primary) or {}).get('label') or MARKE
 {rec_txt}
 
 Cierra con estas dos líneas exactas al final:
-RECOMENDACIÓN: OVER|UNDER|SÍ|NO|NEUTRAL <línea> <mercado>
-CONFIANZA: <1-5>/5
-Sé directo. Menciona consistencia, riesgo y si el promedio sostiene la línea. Si el mercado es Ambos anotan, usa SÍ o NO (no over/under)."""
+TENDENCIA DE LOS DATOS: OVER|UNDER|SÍ|NO|NEUTRAL <línea> <mercado>
+FUERZA DE LA TENDENCIA: <1-5>/5
+Sé directo. Menciona consistencia, riesgo y si el promedio sostiene la línea. Si el mercado es Ambos anotan, usa SÍ o NO (no over/under).
+Si citas cuántos partidos de los últimos N superaron la línea, copia el conteo ya calculado.
++18. Apuesta bajo tu propia responsabilidad."""
 
     try:
         response = _grok_complete(
@@ -602,6 +660,8 @@ class InsightRequest(BaseModel):
 def _insight_cache_key(req: InsightRequest) -> str:
     side = req.side or (req.line if req.market_kind == "yesno" else None)
     payload = {
+        "v": 19,
+        "newest": max((_row_date(v) for v in (req.values or []) if isinstance(v, dict)), default=""),
         "kind": (req.kind or "").lower(),
         "id": str(req.entity_id or ""),
         "name": (req.name or "").strip().lower(),
@@ -663,20 +723,7 @@ def generate_market_insight(req: InsightRequest) -> str:
         )
         rec_line = f"{req.lean or 'NEUTRAL'} {line_txt} {market_label}"
 
-    recent_bits = []
-    for row in (req.values or [])[:8]:
-        if not isinstance(row, dict):
-            continue
-        date = str(row.get("date") or "")[:10]
-        opp = row.get("opponent") or "Rival"
-        if is_yesno:
-            val = row.get("display") or ("Sí" if row.get("value") in (1, "1", True) else "No")
-        else:
-            val = row.get("value")
-        mark = "HIT" if row.get("over") else "MISS"
-        score = f" {row.get('score')}" if row.get("score") else ""
-        recent_bits.append(f"- {date} vs {opp}{score}: {val} ({mark})")
-    recent = "\n".join(recent_bits) if recent_bits else "- Sin serie reciente"
+    recent = _series_block(req.values or [], line_txt, is_yesno, f"{market_label} {line_txt}")
 
     extra = []
     if req.team:
@@ -697,26 +744,29 @@ def generate_market_insight(req: InsightRequest) -> str:
     kind_name = {"team": "EQUIPO", "player": "JUGADOR", "nba": "JUGADOR NBA"}.get((req.kind or "").lower(), (req.kind or "").upper())
     lean_pretty = {"SI": "SÍ", "YES": "SÍ"}.get((req.lean or "").upper(), req.lean or "NEUTRAL")
 
-    prompt = f"""Eres un analista de apuestas deportivas profesional.
+    prompt = f"""{AI_ROLE}
 Habla en español, breve y basado solo en estos datos. 4 a 6 líneas, sin listas numeradas.
 
 {kind_name}: {req.name or 'N/A'}
 {' '.join(extra)}
 
 {stats_txt}
-Inclinación calculada: {lean_pretty} (confianza {req.confidence or '-'}/5).
+Tendencia calculada de los datos: {lean_pretty} (fuerza {req.confidence or '-'}/5).
 
-Serie reciente del mercado {market_label}:
+Serie del mercado {market_label}:
 {recent}
 
 IMPORTANTE: Analiza EXCLUSIVAMENTE el mercado "{market_label}" y la línea {line_txt}.
 Menciona explícitamente "{market_label}" y la línea {line_txt} en el texto.
 No cambies de mercado ni hables de otra estadística como si fuera la principal.
 
+Si citas cuántos de los últimos N partidos quedaron por encima o por debajo, copia el conteo ya calculado.
+El partido marcado MÁS RECIENTE es el último jugado.
+
 Cierra con estas dos líneas exactas al final:
-RECOMENDACIÓN: {rec_line}
-CONFIANZA: {req.confidence or 3}/5
-Sé directo. Menciona consistencia, riesgo y si los datos sostienen esta línea."""
+TENDENCIA DE LOS DATOS: {rec_line}
+FUERZA DE LA TENDENCIA: {req.confidence or 3}/5
+Sé directo. Menciona consistencia, riesgo y si los datos sostienen esta línea. No digas qué apostar."""
 
     if not os.getenv("XAI_API_KEY"):
         return f"No hay clave de IA configurada. Mercado {market_label}, línea {line_txt}."
@@ -809,6 +859,7 @@ class NbaPlayerPropsRequest(BaseModel):
     lines: Optional[dict] = None
     market: Optional[str] = None
     include_ai: bool = True
+    refresh: bool = False
 
 
 @app.get("/api/nba/search")
@@ -854,6 +905,7 @@ def nba_analyze_player(request: NbaPlayerPropsRequest):
             last_n=request.last_n,
             lines=request.lines,
             market=request.market,
+            refresh=request.refresh,
         )
         name = (data.get("player") or {}).get("name") or request.player
         if request.include_ai and data.get("matches"):

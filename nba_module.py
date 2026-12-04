@@ -7,11 +7,18 @@ from pathlib import Path
 import pandas as pd
 import requests
 
+try:
+    import nba_espn
+except Exception:  # pragma: no cover - optional freshness source
+    nba_espn = None
+
 API_KEY = os.getenv("BIGBALLS_API_KEY", "")
 BASE_URL = "https://api.bigballsdata.com/v1"
 CACHE_FILE = Path(os.getenv("NBA_CACHE_FILE", "/tmp/hba_nba_cache.json"))
 CACHE_TTL_STABLE = 12 * 60 * 60
-CACHE_TTL_LIVE = 2 * 60 * 60
+CACHE_TTL_LIVE = 30 * 60
+FORCE_MIN_GAP = 5 * 60  # 'Actualizar' bypasses the cache at most once per player per 5 min
+_last_force = {}
 
 _memory_cache = {}
 
@@ -109,13 +116,13 @@ def _cache_set(key, data, ttl):
     _write_file_cache(store)
 
 
-def api_get(path: str, params=None, ttl: int = CACHE_TTL_STABLE):
+def api_get(path: str, params=None, ttl: int = CACHE_TTL_STABLE, force: bool = False):
     key_val = os.getenv("BIGBALLS_API_KEY", API_KEY)
     if not key_val:
         raise ValueError("Faltan credenciales de datos en este entorno.")
     clean = {k: v for k, v in (params or {}).items() if v is not None and v != ""}
     key = _cache_key(path, clean)
-    cached = _cache_get(key)
+    cached = None if force else _cache_get(key)
     if cached is not None:
         return cached
     response = requests.get(
@@ -396,7 +403,28 @@ def _fetch_player(player_id: str):
     return None
 
 
-def get_player_games(player_name: str, last_n: int = 15, player_id: str = None):
+def _merge_recent(rows, full_name, force=False):
+    """v19: BigBalls can lag a few days. Add any newer game from ESPN's public log.
+
+    BigBalls rows win on the same date (they match the official box scores)."""
+    if nba_espn is None or not full_name:
+        return rows
+    try:
+        aid = nba_espn.find_athlete_id(full_name)
+        extra = nba_espn.recent_games(aid, force=force) if aid else []
+    except Exception:
+        extra = []
+    if not extra:
+        return rows
+    have = {str(r.get("date") or r.get("GAME_DATE") or "")[:10] for r in rows}
+    newest = max(have) if have else ""
+    added = [_map_game(g) for g in extra if g.get("date") and g["date"] not in have and g["date"] > newest]
+    for row in added:
+        row["source"] = "espn"
+    return rows + added
+
+
+def get_player_games(player_name: str, last_n: int = 15, player_id: str = None, fresh: bool = False, force: bool = False):
     profile = None
     full_name = player_name
     if player_id:
@@ -407,13 +435,23 @@ def get_player_games(player_name: str, last_n: int = 15, player_id: str = None):
     if not player_id:
         raise ValueError(f"Jugador '{player_name}' no encontrado")
 
-    data = api_get(f"/players/{player_id}/gamelog", {"limit": max(int(last_n), 1)}, ttl=CACHE_TTL_LIVE)
+    if force:
+        now = time.time()
+        if now - _last_force.get(str(player_id), 0) < FORCE_MIN_GAP:
+            force = False
+        else:
+            _last_force[str(player_id)] = now
+    data = api_get(f"/players/{player_id}/gamelog", {"limit": max(int(last_n), 1)}, ttl=CACHE_TTL_LIVE, force=force)
     rows_raw = data.get("data") if isinstance(data, dict) else data
     if isinstance(rows_raw, dict):
         rows_raw = rows_raw.get("data") or rows_raw.get("games") or rows_raw.get("log") or []
     rows = [_map_game(game) for game in (rows_raw or [])]
+    if fresh:
+        rows = _merge_recent(rows, full_name or player_name, force=force)
     if not rows:
         return pd.DataFrame(), full_name, profile
+    for row in rows:
+        row["opp_abbr"] = (nba_espn.team_abbr(row.get("opponent")) if nba_espn else None) or row.get("abbr")
     df = pd.DataFrame(rows)
     df["GAME_DATE"] = pd.to_datetime(df["GAME_DATE"], errors="coerce")
     df = df.sort_values("GAME_DATE", ascending=False)
@@ -471,6 +509,8 @@ def _summarize(rows, key, line):
         values.append({
             "date": str(row.get("date") or row.get("GAME_DATE") or "")[:10],
             "opponent": row.get("opponent") or "Rival",
+            "opp_abbr": row.get("opp_abbr") or row.get("abbr"),
+            "is_home": row.get("is_home"),
             "value": val,
             "line": line,
             "over": val > line,
@@ -507,13 +547,15 @@ def _recommend(market):
         lean = "UNDER"
     else:
         lean = "NEUTRAL"
+    # v19: symmetric strength, an UNDER as clear as an OVER gets the same stars.
+    strength = max(hit, 100 - hit)
     if games < 5:
         conf = 2
     elif lean == "NEUTRAL":
         conf = 3 if 45 <= hit <= 55 else 2
-    elif hit >= 75 and games >= 8:
+    elif strength >= 75 and games >= 8:
         conf = 5
-    elif hit >= 65 or hit <= 35:
+    elif strength >= 65:
         conf = 4
     else:
         conf = 3
@@ -528,9 +570,22 @@ def _recommend(market):
     }
 
 
-def analyze_nba_player(player=None, player_id=None, last_n=10, lines=None, market=None):
+BINARY_MARKETS = {"DD", "TD"}
+
+
+def average_line(values):
+    """Default line when there is no market line: the player's average for the window,
+    on the nearest .5 (sportsbook style, no pushes). 33.3 -> 33.5, 1.9 -> 1.5."""
+    nums = [float(v) for v in values if v is not None]
+    if not nums:
+        return None
+    avg = sum(nums) / len(nums)
+    return max(0.5, math.floor(avg) + 0.5)
+
+
+def analyze_nba_player(player=None, player_id=None, last_n=10, lines=None, market=None, refresh=False):
     last_n = max(3, min(int(last_n or 10), 25))
-    df, full_name, profile = get_player_games(player or "", last_n, player_id=player_id)
+    df, full_name, profile = get_player_games(player or "", last_n, player_id=player_id, fresh=True, force=bool(refresh))
     if df.empty:
         raise ValueError(f"No se encontraron partidos para {player or player_id}")
     rows = df.to_dict(orient="records")
@@ -540,16 +595,51 @@ def analyze_nba_player(player=None, player_id=None, last_n=10, lines=None, marke
             row["date"] = str(row.get("date") or row["GAME_DATE"])[:10]
         else:
             row["date"] = str(row.get("date") or row.get("GAME_DATE") or "")[:10]
+        for k, v in list(row.items()):
+            if isinstance(v, float) and math.isnan(v):
+                row[k] = None
 
-    merged = dict(DEFAULT_LINES)
+    team_name = (profile or {}).get("team_name")
+    # v19: real market line (DraftKings via ESPN) when the player has a posted prop for
+    # his next game; otherwise the player's own average for this window, never a fixed
+    # line shared by every player.
+    market_info = {}
+    espn_id = None
+    if nba_espn is not None:
+        try:
+            espn_id = nba_espn.find_athlete_id(full_name or player or "")
+            if espn_id and team_name:
+                market_info = nba_espn.market_lines(espn_id, team_name) or {}
+        except Exception:
+            market_info = {}
+    market_lines = market_info.get("lines") or {}
+
+    merged = {}
+    line_source = {}
+    for key, _label, default in NBA_MARKETS:
+        if key in BINARY_MARKETS:
+            merged[key] = 0.5
+            line_source[key] = "fija"
+            continue
+        if key in market_lines:
+            merged[key] = snap_half(market_lines[key], default)
+            line_source[key] = "mercado"
+            continue
+        avg_line = average_line([r.get(key) for r in rows])
+        merged[key] = avg_line if avg_line is not None else default
+        line_source[key] = "promedio" if avg_line is not None else "fija"
     if isinstance(lines, dict):
         for key, value in lines.items():
             if key in merged or key in NBA_LABELS:
                 merged[key] = snap_half(value, merged.get(key, 0.5))
+                line_source[key] = "usuario"
 
     stats = {}
     for key, _label, default in NBA_MARKETS:
         stats[key] = _summarize(rows, key, merged.get(key, default))
+        stats[key]["line_source"] = line_source.get(key)
+        if key in market_lines:
+            stats[key]["market_line"] = market_lines[key]
 
     primary = market if market in stats else "PTS"
     if stats.get(primary, {}).get("games") in (0, None):
@@ -570,6 +660,9 @@ def analyze_nba_player(player=None, player_id=None, last_n=10, lines=None, marke
     rec = _recommend(stats.get(primary))
     player_info = profile or {"id": player_id, "name": full_name}
     player_info["name"] = full_name or player_info.get("name")
+    if not player_info.get("photo") and espn_id:
+        player_info["photo"] = f"https://a.espncdn.com/i/headshots/nba/players/full/{espn_id}.png"
+    newest = rows[0].get("date") if rows else None
     return {
         "player": player_info,
         "team": team,
@@ -579,5 +672,8 @@ def analyze_nba_player(player=None, player_id=None, last_n=10, lines=None, marke
         "primary": primary,
         "recommendation": rec,
         "lines": merged,
+        "line_source": line_source,
+        "market": ({"source": market_info.get("source"), "event": market_info.get("event")} if market_lines else None),
+        "latest_game": newest,
         "played": len(rows),
     }
