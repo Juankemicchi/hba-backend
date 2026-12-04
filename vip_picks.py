@@ -3057,14 +3057,151 @@ def _history_has_today() -> bool:
     return bool(_history_rows_today())
 
 
-def _frozen_status(row: dict, now: datetime) -> str:
+# v19: live match status for the frozen card. The card is frozen, but its status and
+# result must still move: in play -> finished -> graded. Status comes from one batched
+# API-Football call (/fixtures?ids=, up to 20 ids) every few minutes, only while a
+# published football pick has kicked off and is not graded yet; it runs in the
+# background so a card view never waits on it.
+LIVE_IN_PLAY = {"1H", "HT", "2H", "ET", "BT", "P", "SUSP", "INT", "LIVE"}
+LIVE_FINISHED = {"FT", "AET", "PEN"}
+LIVE_VOID = {"PST", "CANC", "ABD", "AWD", "WO"}
+LIVE_STATUS_TTL = 4 * 60
+LIVE_WINDOW_H = 6
+FOOTBALL_FT_FALLBACK_MIN = 135   # no live data: treat as finished this long after kickoff
+NBA_FT_FALLBACK_MIN = 180
+GRADE_KICK_EVERY = 8 * 60
+_live = {"ts": 0.0, "status": {}, "running": False, "grade_ts": 0.0}
+_live_lock = threading.Lock()
+
+
+def _live_fetch(fids: list[int]) -> None:
+    try:
+        fm.set_request_mode("background")
+        fm.begin_call_cycle("live-status", cap=6)
+        out = {}
+        ids = sorted(set(int(f) for f in fids))
+        for i in range(0, len(ids), 20):
+            chunk = "-".join(str(x) for x in ids[i:i + 20])
+            data = fm.api_get("/fixtures", {"ids": chunk}, ttl=LIVE_STATUS_TTL - 30)
+            for item in (data or {}).get("response") or []:
+                fx = item.get("fixture") or {}
+                st = fx.get("status") or {}
+                try:
+                    fid = int(fx.get("id"))
+                except (TypeError, ValueError):
+                    continue
+                goals = item.get("goals") or {}
+                score = None
+                if goals.get("home") is not None and goals.get("away") is not None:
+                    score = f"{goals.get('home')}-{goals.get('away')}"
+                out[fid] = {"short": str(st.get("short") or "").upper(), "elapsed": st.get("elapsed"), "score": score}
+        with _live_lock:
+            _live["status"].update(out)
+            _live["ts"] = time.time()
+        if any(v["short"] in LIVE_FINISHED | LIVE_VOID for v in out.values()):
+            _kick_grading()
+    except Exception:
+        pass
+    finally:
+        try:
+            fm.end_call_cycle("live-status")
+        except Exception:
+            pass
+        with _live_lock:
+            _live["running"] = False
+
+
+def _kick_grading() -> None:
+    """Grade finished picks soon after full time instead of waiting for the next warm loop."""
+    with _live_lock:
+        if time.time() - _live["grade_ts"] < GRADE_KICK_EVERY:
+            return
+        _live["grade_ts"] = time.time()
+
+    def _run():
+        try:
+            from vip_history import grade_pending
+            grade_pending()
+            _hist_memo["ts"] = 0.0
+        except Exception:
+            pass
+
+    threading.Thread(target=_run, name="vip-grade-live", daemon=True).start()
+
+
+def _ensure_live_status(rows: list[dict], now: datetime) -> dict:
+    need = []
+    nba_due = False
+    for r in rows:
+        if (r.get("result") or "pendiente").lower() in {"ganado", "perdido", "nulo"}:
+            continue
+        dt = _parse_kickoff(r.get("kickoff"))
+        if dt is None or dt > now or now - dt > timedelta(hours=LIVE_WINDOW_H):
+            continue
+        sport = (r.get("sport") or "").lower()
+        if sport == "football" and r.get("fixture_id"):
+            need.append(r.get("fixture_id"))
+        elif sport == "nba" and now - dt > timedelta(minutes=NBA_FT_FALLBACK_MIN):
+            nba_due = True
+    if nba_due:
+        _kick_grading()
+    with _live_lock:
+        snapshot = dict(_live["status"])
+        stale = time.time() - _live["ts"] > LIVE_STATUS_TTL
+        start = bool(need) and stale and not _live["running"]
+        if start:
+            _live["running"] = True
+    if start:
+        try:
+            if fm.background_fetches_allowed():
+                threading.Thread(target=_live_fetch, args=(need,), name="vip-live-status", daemon=True).start()
+            else:
+                with _live_lock:
+                    _live["running"] = False
+        except Exception:
+            with _live_lock:
+                _live["running"] = False
+    return snapshot
+
+
+def _frozen_status(row: dict, now: datetime, live: Optional[dict] = None) -> str:
     res = (row.get("result") or "pendiente").lower()
     if res in {"ganado", "perdido", "nulo"}:
         return "finalizado"
     dt = _parse_kickoff(row.get("kickoff"))
-    if dt is not None and dt <= now:
-        return "en_juego"
-    return "por_jugar"
+    sport = (row.get("sport") or "").lower()
+    info = None
+    if live and row.get("fixture_id"):
+        try:
+            info = live.get(int(row.get("fixture_id")))
+        except (TypeError, ValueError):
+            info = None
+    if info:
+        short = info.get("short") or ""
+        if short in LIVE_FINISHED or short in LIVE_VOID:
+            return "finalizado"
+        if short in LIVE_IN_PLAY:
+            return "en_juego"
+        if short in {"NS", "TBD"}:
+            return "por_jugar"
+    if dt is None or dt > now:
+        return "por_jugar"
+    limit = NBA_FT_FALLBACK_MIN if sport == "nba" else FOOTBALL_FT_FALLBACK_MIN
+    if now - dt >= timedelta(minutes=limit):
+        return "finalizado"
+    return "en_juego"
+
+
+def _live_extra(row: dict, live: Optional[dict]) -> dict:
+    if not live or not row.get("fixture_id"):
+        return {}
+    try:
+        info = live.get(int(row.get("fixture_id")))
+    except (TypeError, ValueError):
+        return {}
+    if not info:
+        return {}
+    return {"live_status": info.get("short"), "live_score": info.get("score"), "live_elapsed": info.get("elapsed")}
 
 
 def _order_frozen(picks: list[dict]) -> list[dict]:
@@ -3161,6 +3298,10 @@ def _slate_from_history(sport: str, league_id: Optional[int]) -> Optional[dict]:
     fixtures = []
     seen_fx = set()
     now = datetime.now(BOGOTA)
+    try:
+        live = _ensure_live_status(rows, now)
+    except Exception:
+        live = {}
     for r in rows:
         raw = r.get("raw") or {}
         if isinstance(raw, str):
@@ -3201,7 +3342,8 @@ def _slate_from_history(sport: str, league_id: Optional[int]) -> Optional[dict]:
             "pick_mas_seguro": bool(raw.get("pick_mas_seguro")),
             "alt_line": bool(raw.get("alt_line")),
             "result": r.get("result") or "pendiente",
-            "match_status": _frozen_status(r, now),
+            "match_status": _frozen_status(r, now, live),
+            **_live_extra(r, live),
             "frozen": True,
         })
         match = r.get("match") or ""
