@@ -745,7 +745,7 @@ def _recommend(market):
     if games < 5:
         conf = 1
     elif lean == "NEUTRAL":
-        conf = 2 if strength >= 60 else 1
+        conf = 1  # no clear trend: 1 star, however close to a 65% threshold
     elif strength >= 75 and games >= 8:
         conf = 5
     elif strength >= 65:
