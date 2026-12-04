@@ -429,6 +429,15 @@ def get_player_games(player_name: str, last_n: int = 15, player_id: str = None, 
     full_name = player_name
     if player_id:
         profile = _fetch_player(player_id)
+        if (not profile or not profile.get("team_name")) and player_name:
+            # v19: /players/{id} often has no team; the search result for the same id does.
+            try:
+                for cand in search_players(player_name, limit=8):
+                    if str(cand.get("id")) == str(player_id):
+                        profile = {**(profile or {}), **{k: v for k, v in cand.items() if v not in (None, "")}}
+                        break
+            except Exception:
+                pass
         full_name = (profile or {}).get("name") or player_name
     if not player_id:
         player_id, full_name, profile = get_player_id(player_name)
