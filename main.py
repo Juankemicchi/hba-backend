@@ -12,6 +12,8 @@ from nba_module import (
     get_nba_roster,
     analyze_nba_player,
     NBA_LABELS,
+    UpstreamError as NbaUpstreamError,
+    UPSTREAM_MSG as NBA_UPSTREAM_MSG,
 )
 from football_module import (
     get_team_stats,
@@ -862,12 +864,24 @@ class NbaPlayerPropsRequest(BaseModel):
     refresh: bool = False
 
 
+def _nba_http_error(e: Exception, where: str) -> HTTPException:
+    """v19b: the real error is always logged; an upstream outage is 503 (not a user 400)."""
+    if isinstance(e, NbaUpstreamError):
+        print(f"HBA-NBA {where} upstream-unavailable: {e.reason} (status={e.status})", flush=True)
+        return HTTPException(status_code=503, detail=NBA_UPSTREAM_MSG)
+    if isinstance(e, ValueError):
+        print(f"HBA-NBA {where} rejected: {str(e)[:200]}", flush=True)
+        return HTTPException(status_code=400, detail=sec.safe_error(e))
+    print(f"HBA-NBA {where} unexpected {type(e).__name__}: {str(e)[:300]}", flush=True)
+    return HTTPException(status_code=500, detail="Error interno al consultar la NBA. Inténtalo de nuevo en un momento.")
+
+
 @app.get("/api/nba/search")
 def nba_search(q: str = "", query: str = ""):
     try:
         return search_nba((q or query or "").strip())
     except Exception as e:
-        raise HTTPException(status_code=400, detail=sec.safe_error(e))
+        raise _nba_http_error(e, "search")
 
 
 @app.get("/api/nba/teams")
@@ -875,7 +889,7 @@ def nba_teams():
     try:
         return {"teams": list_nba_teams()}
     except Exception as e:
-        raise HTTPException(status_code=400, detail=sec.safe_error(e))
+        raise _nba_http_error(e, "teams")
 
 
 @app.get("/api/nba/roster")
@@ -891,7 +905,7 @@ def nba_roster(team_id: str = "", team: str = ""):
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=400, detail=sec.safe_error(e))
+        raise _nba_http_error(e, "roster")
 
 
 @app.post("/api/nba/analyze/player")
@@ -916,7 +930,7 @@ def nba_analyze_player(request: NbaPlayerPropsRequest):
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=400, detail=sec.safe_error(e))
+        raise _nba_http_error(e, "analyze")
 
 @app.post("/api/insight")
 def market_insight(request: InsightRequest):

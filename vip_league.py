@@ -277,7 +277,7 @@ def _compute_worker(fx: dict) -> tuple[list[dict], list[dict]]:
         fm.set_request_mode("background")
 
 
-TIER_RANK = {"Máxima": 0, "Recomendado": 1, "Media": 2, "Opción con riesgo": 3}
+TIER_RANK = {"Máxima": 0, "Tendencia sólida": 1, "Media": 2, "Opción con riesgo": 3}
 
 
 def _f(v, default=0.0) -> float:
@@ -314,7 +314,7 @@ def _card_filters_pass(c: dict) -> bool:
 
 
 def classify(c: dict) -> tuple[str, list[str]]:
-    """-> (tier, flags). Máxima only with every Máxima rule; Recomendado = card filters; else relaxed."""
+    """-> (tier, flags). Máxima only with every Máxima rule; Tendencia sólida = card filters; else relaxed."""
     flags: list[str] = []
     edge = _f(c.get("edge"))
     books = int(_f(c.get("bookmakers")))
@@ -344,7 +344,7 @@ def classify(c: dict) -> tuple[str, list[str]]:
     if mx:
         return "Máxima", []
     if _card_filters_pass(c):
-        return "Recomendado", flags
+        return "Tendencia sólida", flags
     if conf >= vp.CONF_MEDIA and edge >= 0:
         return "Media", flags
     return "Opción con riesgo", flags
@@ -422,7 +422,7 @@ def _fixture_options(cands: list[dict], card: list[dict], limit: int = 3) -> lis
         return (p.get("market_label"), p.get("selection"), p.get("line"), p.get("entity"))
 
     for p in card:
-        tier = "Máxima" if p.get("maxima_confianza") else "Recomendado"
+        tier = "Máxima" if p.get("maxima_confianza") else "Tendencia sólida"
         opts.append(_option(p, in_card=True, tier=tier, flags=[]))
         seen.add(key(p))
     rest = []
@@ -867,7 +867,7 @@ def _league_analysis(league: Optional[str] = None, day: Optional[str] = None, od
     base["preferred_view"] = "combinada_segura" if (rng or SAFE_RE.search(_norm(blob))) else "options"
     base["tiers_help"] = {
         "Máxima": "cumple todas las reglas de Máxima confianza de HBA",
-        "Recomendado": "cumple los filtros de la tarjeta diaria",
+        "Tendencia sólida": "cumple los filtros de la tarjeta diaria",
         "Media": "confianza 3 y edge no negativo, pero no cumple todos los filtros de la tarjeta",
         "Opción con riesgo": "filtros relajados: edge bajo/negativo, pocas casas o muestra corta; riesgo mayor que un pick de la tarjeta",
     }

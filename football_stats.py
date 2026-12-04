@@ -201,13 +201,15 @@ def recommend(market):
         lean = "UNDER"
     else:
         lean = "NEUTRAL"
+    basis = yes_rate if (market.get("kind") == "yesno" and yes_rate is not None) else hit
+    strength = max(basis, 100 - basis)
     if games < 5:
-        conf = 2
+        conf = 1
     elif lean == "NEUTRAL":
-        conf = 3 if 45 <= hit <= 55 else 2
-    elif hit >= 75 and games >= 8:
+        conf = 2 if strength >= 60 else 1
+    elif strength >= 75 and games >= 8:
         conf = 5
-    elif hit >= 65 or hit <= 35:
+    elif strength >= 65:
         conf = 4
     else:
         conf = 3

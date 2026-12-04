@@ -44,7 +44,7 @@ SYSTEM = (
     "segura o un rango como 1,4-1,6), presenta primero 'combinada_segura.combinadas[0]': cada selección con su cuota, probabilidad (model_prob), "
     "hit rate y casas, y luego la cuota total, la probabilidad conjunta y 'estimated_return_per_unit'; di si cae dentro del rango pedido o si es la más cercana. "
     "Aclara que el rango se leyó como cuota TOTAL de la combinada; (3) muestra por partido las 'options' con su etiqueta tier "
-    "(Máxima / Recomendado / Media / Opción con riesgo) y explica en una frase por qué; di claramente cuando una opción es de filtros relajados "
+    "(Máxima / Tendencia sólida / Media / Opción con riesgo) y explica en una frase por qué; di claramente cuando una opción es de filtros relajados "
     "(edge bajo o negativo, pocas casas, muestra corta) y que es más riesgosa que un pick de la tarjeta diaria; (4) razona cada selección en una frase "
     "(aciertos/partidos y probabilidad HBA vs probabilidad de las casas); (5) incluye siempre las 'notes' de riesgo de la combinada: seguro no es garantizado, "
     "la probabilidad conjunta baja con cada selección y asume partidos independientes. "
