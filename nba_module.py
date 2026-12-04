@@ -207,8 +207,10 @@ def api_get(path: str, params=None, ttl: int = CACHE_TTL_STABLE, force: bool = F
     if response.status_code == 429:
         hdr = {k: v for k, v in response.headers.items() if k.lower().startswith(("retry-after", "x-ratelimit", "ratelimit"))}
         wait = 600
+        daily = "daily quota" in (response.text or "").lower()
         try:
-            wait = min(max(int(float(response.headers.get("Retry-After", wait))), 60), 3600)
+            # a spent DAILY quota can be waited out until its reset (Retry-After); other 429s: <= 1h
+            wait = min(max(int(float(response.headers.get("Retry-After", wait))), 60), 6 * 3600 if daily else 3600)
         except (TypeError, ValueError):
             pass
         _budget["blocked_until"] = time.time() + wait
@@ -576,6 +578,8 @@ def _espn_player_games(espn_id, last_n, name=None, force=False):
     if not aid.isdigit():
         aid = nba_espn.find_athlete_id(name or "") if (nba_espn and name) else None
     if not aid:
+        if name and nba_espn.list_teams():
+            raise ValueError(f"Jugador '{name}' no encontrado")  # ESPN is up and has no such player
         raise UpstreamError("jugador no encontrado en la fuente alterna")
     profile = nba_espn.athlete_profile(aid) or {"id": f"espn:{aid}", "name": name}
     games = nba_espn.recent_games(aid, force=force)
@@ -602,7 +606,7 @@ def get_player_games(player_name: str, last_n: int = 15, player_id: str = None, 
         try:
             out = _espn_player_games(None, last_n, name, force=force)
         except UpstreamError:
-            raise exc
+            raise exc  # (ValueError "no encontrado" propagates as a normal 400)
         print(f"HBA-NBA fallback=espn player={name!r} reason={exc.reason}", flush=True)
         return out
 
